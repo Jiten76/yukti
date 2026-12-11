@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Number gate: README test counts must match what the suite actually does.
+
+The portfolio's thesis is "every number is re-checkable from the source."
+A hand-typed count that drifts from the suite defeats that thesis, so this
+gate makes the README's test numbers single-sourced: it runs the suite with
+the *same* interpreter and fails the build if the README disagrees with what
+pytest actually reports.
+
+It checks three classes of claim against the live run:
+
+  * "<N> tests"     -> total collected (passed + skipped + xfail + xpass)
+  * "<N> passing"   -> passed
+  * "<N> skipped"   -> skipped
+
+The "passing" check is the subtle one: a reader runs the `pytest tests -q`
+the README itself prints and sees "328 passed, 1 skipped"; if the README
+says "329 passing" that is the off-by-one that invites re-checking everything.
+No hand-typing: change a test's status and the gate tells you the README is
+stale. Wire it into CI (and pre-commit, if one exists); it exits non-zero on
+any drift, and refuses to certify numbers against a non-green suite.
+
+    python scripts/check-readme-numbers.py
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+README = ROOT / "README.md"
+TESTS = ROOT / "tests"
+
+# Prose claims. "tests"/"passing"/"skipped" must be whole words, so
+# "pytest tests", "demo + tests", "passed ungoverned" never match.
+CLAIM_PATTERNS = {
+    "tests": re.compile(r"(\d+)\s+tests\b"),
+    "passing": re.compile(r"(\d+)\s+passing\b"),
+    "skipped": re.compile(r"(\d+)\s+skipped\b"),
+}
+
+# Counts in pytest's quiet summary line, e.g. "328 passed, 1 skipped in 1.6s".
+_CATEGORIES = ("passed", "failed", "skipped", "error", "errors", "xfailed", "xpassed")
+
+
+def run_suite() -> dict[str, int]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", str(TESTS), "-q"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    out = proc.stdout + proc.stderr
+
+    # The summary is the last line mentioning an outcome.
+    summary = ""
+    for line in reversed(out.splitlines()):
+        if re.search(r"\b(passed|failed|error|skipped|no tests ran)\b", line):
+            summary = line
+            break
+    if not summary:
+        sys.exit("number gate: could not find a pytest summary line.\n" + out[-2000:])
+
+    counts = dict.fromkeys(_CATEGORIES, 0)
+    for cat in _CATEGORIES:
+        m = re.search(rf"(\d+)\s+{cat}\b", summary)
+        if m:
+            counts[cat] = int(m.group(1))
+
+    failed = counts["failed"] + counts["error"] + counts["errors"]
+    if failed or proc.returncode not in (0,):
+        sys.exit(
+            "number gate: suite is not green, cannot certify README numbers "
+            f"(exit {proc.returncode}): {summary.strip()}"
+        )
+
+    counts["_collected"] = (
+        counts["passed"] + counts["skipped"] + counts["xfailed"] + counts["xpassed"]
+    )
+    return counts
+
+
+def main() -> int:
+    if not README.exists():
+        sys.exit(f"number gate: {README} not found")
+
+    counts = run_suite()
+    expected = {
+        "tests": counts["_collected"],
+        "passing": counts["passed"],
+        "skipped": counts["skipped"],
+    }
+
+    text = README.read_text()
+    drift: list[str] = []
+    checked = 0
+    saw_tests = False
+
+    for kind, pat in CLAIM_PATTERNS.items():
+        found = [int(m.group(1)) for m in pat.finditer(text)]
+        if kind == "tests":
+            saw_tests = bool(found)
+        for n in found:
+            checked += 1
+            if n != expected[kind]:
+                drift.append(f"  '{n} {kind}' in README != live {expected[kind]}")
+
+    if not saw_tests:
+        sys.exit(
+            "number gate: no '<N> tests' claim found in README.md. "
+            "The test count must be stated so it can be checked against the suite."
+        )
+
+    if drift:
+        print("number gate: README test numbers are stale.", file=sys.stderr)
+        print("\n".join(drift), file=sys.stderr)
+        print(
+            f"  live: {counts['_collected']} tests "
+            f"({counts['passed']} passing, {counts['skipped']} skipped)",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"number gate OK: {checked} README claim(s) all match the live suite "
+        f"= {counts['_collected']} tests ({counts['passed']} passing, "
+        f"{counts['skipped']} skipped)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
