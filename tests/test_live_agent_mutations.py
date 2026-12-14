@@ -35,7 +35,9 @@ _TS = "1755600000000000000"
 @pytest.fixture()
 def strict(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False, unbound_agent_decision=Decision.DENY)
+    app = create_app(
+        run_simulator=False, allow_unauthenticated_ingest=True, unbound_agent_decision=Decision.DENY
+    )
     with TestClient(app) as c:
         c.post("/v1/envelopes", json=agent_mod.envelope_grant())
         yield c
@@ -82,9 +84,10 @@ def _decide(client: TestClient, export: dict[str, Any]) -> list[dict[str, Any]]:
 _CONFUSABLE = "docs" + chr(0x2011) + "helper"
 
 
-@pytest.mark.parametrize("name", ["", " ", "docs-helper.", "DOCS-HELPER", _CONFUSABLE])
+@pytest.mark.parametrize("name", ["", " ", "docs-helper.", _CONFUSABLE])
 def test_agent_name_variants_are_unbound_and_denied(strict: TestClient, name: str) -> None:
-    # case 3: binding is exact-match on identity; any variant is unbound -> DENY
+    # case 3: a different name (empty, suffixed, confusable) is a different, unbound
+    # identity -> DENY. Case and padding are not different names (see below).
     export = _raw(
         [
             ("gen_ai.agent.name", name),
@@ -179,7 +182,8 @@ def test_span_attrs_override_resource_attrs(strict: TestClient) -> None:
 
 
 def test_duplicate_span_in_batch_is_isolated(strict: TestClient) -> None:
-    # cases 5/6: identical span twice -> the duplicate errors, the batch survives
+    # cases 5/6: identical span twice -> the duplicate is an idempotent replay
+    # (SC4): judged once, reported as DUPLICATE, never an ERROR
     b = {
         "trace_id": "otel-d",
         "agent": "docs-helper",
@@ -189,7 +193,9 @@ def test_duplicate_span_in_batch_is_isolated(strict: TestClient) -> None:
     }
     span = otel.read_file_span(span_id="01", **b)
     body = strict.post("/v1/traces", json=otel.export("m", [span, span])).json()
-    assert body["decisions"].get("ERROR") == 1
+    assert body["decisions"].get("DUPLICATE") == 1 and "ERROR" not in body["decisions"]
+    first, second = body["results"]
+    assert second["duplicate"] is True and second["decision"] == first["decision"]
 
 
 def test_post_report_mentioning_url_without_fetch_is_allowed(strict: TestClient) -> None:
@@ -422,3 +428,26 @@ def test_recording_never_serializes_the_api_key(
     blob = json.dumps(run.to_dict())
     assert "sk-ant-super-secret-value" not in blob
     assert os.environ["ANTHROPIC_API_KEY"] not in blob
+
+
+@pytest.mark.parametrize("name", ["DOCS-HELPER", " docs-helper ", "Docs-Helper"])
+def test_case_and_padding_are_the_same_principal(strict: TestClient, name: str) -> None:
+    """Review criteria R9/Y4: principals are normalized (casefold, strip) on both
+    sides, so a re-cased or padded name binds the same envelope and gets exactly the
+    verdict the canonical name gets, never a looser one."""
+    def decide(n: str, span: str) -> dict[str, Any]:
+        export = _raw(
+            [
+                ("gen_ai.agent.name", n),
+                ("action", "network_egress"),
+                ("destination", "raw.githubusercontent.com"),
+                ("capability", "http_get"),
+            ],
+            span=span,
+        )
+        [r] = _decide(strict, export)
+        return r
+
+    canonical, variant = decide("docs-helper", "01"), decide(name, "02")
+    assert variant["envelope_bound"] is True
+    assert (variant["decision"], variant["patterns"]) == (canonical["decision"], canonical["patterns"])

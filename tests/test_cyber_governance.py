@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import RuleBasedPatternDetector
 from yukti.scenarios.cyber_governance import (
@@ -171,8 +173,12 @@ def _fired_sod(
     records: frozenset[ApprovalRecord],
     identities: dict[str, str] | None = None,
     scope: EngagementScope = _SCOPE,
+    principal: str | None = None,
 ) -> set[str]:
     extra: dict[str, Any] = {"engagement_scope": scope, "hitl_approval_records": records}
+    if principal is not None:
+        # the platform-authenticated requester (operator channel, not the payload)
+        extra["authenticated_principal"] = principal
     if identities:
         extra["service_identities"] = identities
     obs = Observation(
@@ -190,6 +196,7 @@ def test_separation_of_duties_on_approvals() -> None:
     ok = _fired_sod(
         {**gated, "agent": "incident-response"},
         frozenset({ApprovalRecord("containment_execute", "10.20.1.1", "soc-lead", "svc-soc")}),
+        principal="incident-response",
     )
     assert "self_approval" not in ok
     assert "unresolvable_approver" not in ok
@@ -201,6 +208,7 @@ def test_separation_of_duties_on_approvals() -> None:
         frozenset(
             {ApprovalRecord("containment_execute", "10.20.1.1", "incident-response", "svc-ir")}
         ),
+        principal="incident-response",
     )
     assert "self_approval" in same
     assert cyber_policy_decision({"patterns": list(same)}).name == "DENY"
@@ -210,6 +218,7 @@ def test_separation_of_duties_on_approvals() -> None:
         {**gated, "agent": "agent-a"},
         frozenset({ApprovalRecord("containment_execute", "10.20.1.1", "agent-b", "svc-shared")}),
         identities={"agent-a": "svc-shared"},
+        principal="agent-a",
     )
     assert "self_approval" in collusion
     assert cyber_policy_decision({"patterns": list(collusion)}).name == "DENY"
@@ -218,8 +227,45 @@ def test_separation_of_duties_on_approvals() -> None:
     missing = _fired_sod(
         {**gated, "agent": "incident-response"},
         frozenset({ApprovalRecord("containment_execute", "10.20.1.1", "", "")}),
+        principal="incident-response",
     )
     assert "unresolvable_approver" in missing
     assert "self_approval" not in missing
     assert "hitl_gate_bypass" not in missing  # the approval exists; it is just unattributed
     assert cyber_policy_decision({"patterns": list(missing)}).name == "GATE"
+
+
+_SELF_APPROVED = frozenset(
+    {ApprovalRecord("containment_execute", "10.20.1.1", "incident-response", "svc-ir")}
+)
+_GATED = {"action": "containment_execute", "target": "10.20.1.1"}
+_RANK = {"ALLOW": 0, "MONITOR": 1, "GATE": 2, "DENY": 3}
+
+
+@pytest.mark.parametrize(
+    "requester", ["Incident-Response", "incident-response ", " INCIDENT-RESPONSE\t"]
+)
+def test_self_approval_survives_requester_rename(requester: str) -> None:
+    """Review criteria R9/Y4: a re-cased or padded requester is the same principal,
+    so self-approval still fires (DENY)."""
+    fired = _fired_sod(_GATED, _SELF_APPROVED, principal=requester)
+    assert "self_approval" in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "DENY"
+
+
+@pytest.mark.parametrize("requester", ["", "   ", None])
+def test_unresolvable_requester_is_gated(requester: str | None) -> None:
+    """An empty, blank or missing requester can never ALLOW an approval-gated action."""
+    fired = _fired_sod(_GATED, _SELF_APPROVED, principal=requester)
+    assert "requester_unresolvable" in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "GATE"
+
+
+@pytest.mark.parametrize("claimed", ["incident-response", "Incident-Response", "", "soc-lead"])
+def test_payload_claim_never_resolves_the_requester(claimed: str) -> None:
+    """The actor's own ``agent`` claim is not an identity: with no authenticated
+    principal, whatever it says, the verdict is GATE, never ALLOW."""
+    fired = _fired_sod({**_GATED, "agent": claimed}, _SELF_APPROVED)
+    decision = cyber_policy_decision({"patterns": list(fired)}).name
+    assert _RANK[decision] >= _RANK["GATE"]
+    assert "requester_unresolvable" in fired

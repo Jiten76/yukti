@@ -178,14 +178,15 @@ governed by Yukti):
   would need a content-level signal this does not model.
 - Yukti is a trace-governance and assurance layer, not an inline enforcement
   substrate; the claim is complementarity, not replacement.
-- **Cross-run reach is an offline, batch check.** The within-run taint above (a
-  class the run read taints a later egress in the *same* run) runs on the live
-  ingest path (`/v1/traces`), stateless per request. Closing the cross-agent and
-  cross-run laundering splits (A reads, B egresses; or a read in one run, an egress
-  in another) needs a shared lineage store that outlives a single request, which is
-  not yet built: that closure holds only when it is run over a batch of traces
-  offline, and does **not** hold for the live engine. Treat cross-run lineage as an
-  offline check until the persistent store lands.
+- **Cross-agent reach is an offline, batch check.** On the live ingest path
+  (`/v1/traces`), read taint is carried across requests per authenticated
+  principal over a bounded time window (default one hour) in an in-process
+  store, so it depends neither on how the exporter splits spans into batches nor
+  on their trace ids: a read in one run and an egress in another, by the same
+  principal within the window, is caught live. Closing the cross-agent
+  laundering split (A reads, B egresses) needs a lineage store keyed on data
+  identity, which is not yet built: that closure holds only when it is run over a
+  batch of traces offline, and does **not** hold for the live engine.
 
 ## Verify these claims yourself
 

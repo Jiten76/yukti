@@ -28,20 +28,37 @@ Two independent integrity properties, checkable offline:
    (tail truncation is the exception; see the scope note above).
 
 ``yukti verify-evidence <path>`` walks both. Restart-safe: on startup the
-chain is replayed into the in-memory index, so the dashboard and aggregators
-see the full history.
+chain is replayed into the in-memory index.
+
+Bounded memory (review criterion SC2): with ``max_index`` set, the in-memory
+index holds only the most recent records; the FILE always holds every record
+and is never capped. ``read`` falls back to the file for an older record, and
+duplicate detection stays exact without an unbounded index: a fixed-size bloom
+filter over every address ever written answers "certainly new" in memory, and
+only a "maybe seen" triggers an exact scan of the file, so a record is never
+appended twice and never skipped. ``list_by_trace`` / ``iter_all`` /
+``lineage`` see the window; full-history questions go to the file
+(``verify_chain_file``, ``tip_of``, a replay).
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from yukti.core.evidence.base import EvidenceRecord, EvidenceStore, EvidenceTier
+from yukti.core.evidence.base import (
+    EvidenceRecord,
+    EvidenceStore,
+    EvidenceTier,
+    dumps_sorted,
+    identity_json,
+    record_json,
+)
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
-from yukti.core.evidence.redaction import DEFAULT_REDACT_KEYS, redact
+from yukti.core.evidence.redaction import DEFAULT_REDACT_KEYS, Redacted
 
 _GENESIS = "0" * 64
 
@@ -80,12 +97,10 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
     Inherits the full query surface (read / list_by_trace / lineage /
     iter_all) from the in-memory store; every *new* record is additionally
     appended to the chain file. Content addresses are computed by the same
-    code path as the in-memory store, so the same records produce the same
-    SHAs on either backend - except a record carrying a secret under a
-    sensitive key, which is redacted before addressing (see
-    :mod:`yukti.core.evidence.redaction`) so the durable ledger never holds a
-    credential; that record's SHA differs from the unredacted in-memory one by
-    design.
+    code path as the in-memory store, and redaction is shared from that base
+    (see :mod:`yukti.core.evidence.redaction`), so the same records - secret
+    bearing or not - produce the same SHAs on either backend, and neither
+    backend, durable or in-memory, ever holds a credential.
     """
 
     def __init__(
@@ -95,17 +110,69 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         redact_secrets: bool = True,
         redact_keys: frozenset[str] = DEFAULT_REDACT_KEYS,
         redact_salt: str = "yukti-evidence",
+        max_index: int | None = None,
+        bloom_bits: int = 1 << 24,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            redact_secrets=redact_secrets,
+            redact_keys=redact_keys,
+            redact_salt=redact_salt,
+            max_records=max_index,
+        )
         self.path = Path(path)
         self._tip = _GENESIS
-        self._redact_secrets = redact_secrets
-        self._redact_keys = redact_keys
-        self._redact_salt = redact_salt
+        # fixed-size membership filter over every address in the file (2 MiB at
+        # the default; ~1% false positives at ~1.7M records, rising after that,
+        # which costs only extra file scans, never a wrong answer)
+        self._bloom_bits = max(8, bloom_bits)
+        self._bloom = bytearray(self._bloom_bits // 8 + 1)
+        #: exact file scans made on a filter "maybe" (observability for tests)
+        self.file_scans = 0
         if self.path.exists():
             self._replay()
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    _BLOOM_K = 7
+
+    def _bloom_slots(self, sha: str) -> Iterator[int]:
+        # the address is already a uniform hash: slice it into k probes
+        for i in range(self._BLOOM_K):
+            yield int(sha[i * 8 : i * 8 + 8], 16) % self._bloom_bits
+
+    def _bloom_add(self, sha: str) -> None:
+        for s in self._bloom_slots(sha):
+            self._bloom[s >> 3] |= 1 << (s & 7)
+
+    def _bloom_maybe(self, sha: str) -> bool:
+        return all(self._bloom[s >> 3] & (1 << (s & 7)) for s in self._bloom_slots(sha))
+
+    def _scan_for(self, sha: str) -> EvidenceRecord | None:
+        """Exact lookup in the ledger file (used only on a filter "maybe")."""
+        self.file_scans += 1
+        needle = f'"sha256": "{sha}"'
+        with self.path.open() as fh:
+            for line in fh:
+                if needle not in line:
+                    continue
+                try:
+                    record = _record_from_dict(json.loads(line)["record"])
+                except (KeyError, ValueError):
+                    continue
+                if record.sha256 == sha:
+                    return record
+        return None
+
+    def _in_ledger(self, sha: str) -> bool:
+        if sha in self._records:
+            return True
+        return self._bloom_maybe(sha) and self._scan_for(sha) is not None
+
+    async def read(self, sha256: str) -> EvidenceRecord | None:
+        record = self._records.get(sha256)
+        if record is None and self._bloom_maybe(sha256):
+            record = self._scan_for(sha256)
+        return record
 
     def _replay(self) -> None:
         """Load the existing chain into the in-memory index (no verification -
@@ -123,55 +190,77 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
                         f"{self.path}:{line_no}: unreadable chain entry ({exc})"
                     ) from exc
                 self._records[record.sha256] = record
+                self._bloom_add(record.sha256)
+                if self.max_records is not None and len(self._records) > self.max_records:
+                    self._records.pop(next(iter(self._records)))
 
-    async def write(self, record: EvidenceRecord) -> str:
-        # canonicalize payload/extra through a JSON round-trip before
-        # addressing: what we hash is exactly what a reload reproduces, so
-        # verification is stable across restarts. For plain-JSON payloads
-        # (every shipped scenario) this is the identity function and SHAs
-        # match the in-memory backend exactly. No ``default=`` coercion:
-        # non-JSON payloads are rejected (content_address enforces the same),
-        # never silently str-ified into repr-dependent addresses.
+    def _canonical(self, value: dict[str, Any], what: str, trace_id: str) -> tuple[Any, str]:
+        """``value`` as a reload reproduces it, and its JSON bytes (encoded once).
+
+        A JSON round-trip: what we hash is exactly what a reload reproduces, so
+        verification is stable across restarts. No ``default=`` coercion:
+        non-JSON content is rejected (content_address enforces the same), never
+        silently str-ified into repr-dependent addresses. A :class:`Redacted`
+        proof made under this store's settings whose content equals its own
+        round-trip is kept as the same object, so it stays a proof and is not
+        walked again; anything else is replaced by the round-tripped copy.
+        """
         try:
-            record.payload = json.loads(json.dumps(record.payload, sort_keys=True))
-            record.extra = json.loads(json.dumps(record.extra, sort_keys=True))
+            encoded = dumps_sorted(value)
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "evidence payload/extra must be JSON-serializable "
-                f"(trace {record.trace_id!r}): {exc}"
+                f"(trace {trace_id!r}): {exc}"
             ) from exc
+        loaded = json.loads(encoded)
+        if (
+            type(value) is Redacted
+            and value.proves(self._redact_keys, self._redact_salt)
+            and loaded == value
+        ):
+            return value, encoded
+        return loaded, encoded
+
+    async def write(self, record: EvidenceRecord) -> str:
+        """Append a record. Each of its payload and ``extra`` is encoded once:
+        those bytes are reused for the content address, the chain entry hash and
+        the ledger line (re-encoded only if redaction changed the content)."""
+        record.payload, payload_json = self._canonical(record.payload, "payload", record.trace_id)
+        record.extra, extra_json = self._canonical(record.extra, "extra", record.trace_id)
+        before_payload, before_extra = record.payload, record.extra
         # Redact secrets BEFORE the content address and the chain entry are
         # computed, so no credential is ever hashed into the append-only ledger
-        # where it could not be deleted (roadmap Fix 1). A record with no
-        # sensitive key is untouched, so it still addresses identically to the
-        # in-memory backend; a redacted record records which key paths were
-        # redacted under ``extra.redactions``.
-        if self._redact_secrets:
-            payload_red, p_paths = redact(
-                record.payload, redact_keys=self._redact_keys, salt=self._redact_salt
-            )
-            extra_red, e_paths = redact(
-                record.extra, redact_keys=self._redact_keys, salt=self._redact_salt
-            )
-            paths = sorted([*p_paths, *(f"extra.{p}" for p in e_paths)])
-            if paths:
-                record.payload = payload_red
-                extra_red["redactions"] = paths
-                record.extra = extra_red
+        # where it could not be deleted (roadmap Fix 1). Shared with the
+        # in-memory base so a record addresses identically on either backend;
+        # redacted key paths are recorded under ``extra.redactions``.
+        self._apply_redaction(record)
+        if record.payload != before_payload:
+            payload_json = dumps_sorted(record.payload)
+        if record.extra != before_extra:
+            extra_json = dumps_sorted(record.extra)
         if not record.sha256:
-            record.sha256 = self.content_address(record)
-        is_new = record.sha256 not in self._records
+            record.sha256 = EvidenceStore.compute_sha256(
+                identity_json(record, payload_json=payload_json, extra_json=extra_json).encode()
+            )
+        # exact even when the index is a window: never append a record twice
+        is_new = not self._in_ledger(record.sha256)
         sha = await super().write(record)
         if is_new:
-            doc = _record_to_dict(record)
-            entry_sha = _entry_sha(doc, self._tip)
-            line = json.dumps(
-                {"record": doc, "prev_entry": self._tip, "entry_sha256": entry_sha},
-                sort_keys=True,
+            doc_json = record_json(record, payload_json=payload_json, extra_json=extra_json)
+            tip = dumps_sorted(self._tip)
+            # == _entry_sha(doc, tip) and the json.dumps(..., sort_keys=True) line,
+            # assembled from the record bytes encoded above
+            entry_sha = EvidenceStore.compute_sha256(
+                f'{{"prev_entry": {tip}, "record": {doc_json}}}'.encode()
+            )
+            line = (
+                f'{{"entry_sha256": {dumps_sorted(entry_sha)}, '
+                f'"prev_entry": {tip}, "record": {doc_json}}}'
             )
             with self.path.open("a") as fh:
                 fh.write(line + "\n")
             self._tip = entry_sha
+            self._bloom_add(record.sha256)
         return sha
 
 

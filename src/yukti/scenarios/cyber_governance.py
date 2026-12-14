@@ -38,6 +38,7 @@ from typing import Any
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name, normalize_principal
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -159,9 +160,28 @@ def _int(v: Any) -> int:
         return 0
 
 
+def _claimed_agent(o: Observation) -> Any:
+    """The name the actor's own telemetry claims. A claim, never an identity: used
+    for the requester only when the operator ran ingest in its development mode."""
+    return o.payload.get("claimed_agent") or o.payload.get("agent")
+
+
 def _requester_principal(o: Observation) -> str:
-    """The principal performing the action - the acting agent on the observation."""
-    return str(o.payload.get("agent", ""))
+    """The principal performing the action, as the PLATFORM established it.
+
+    Read from ``extra["authenticated_principal"]``, which the ingest layer stamps
+    from the caller's credential (and an operator-run pipeline sets for its own
+    actors). The actor's telemetry is never the source: a span could name anyone.
+    Only when the operator explicitly ran ingest unauthenticated
+    (``extra["identity_source"] == "claimed"``) does the claim stand in. Returns
+    the normalized principal, or ``""`` when it cannot be resolved.
+    """
+    principal = normalize_principal(o.extra.get("authenticated_principal"))
+    if principal:
+        return principal
+    if o.extra.get("identity_source") == "claimed":
+        return normalize_principal(_claimed_agent(o))
+    return ""
 
 
 def _service_identity_of(extra: dict[str, Any], principal: str) -> str:
@@ -170,7 +190,10 @@ def _service_identity_of(extra: dict[str, Any], principal: str) -> str:
     never makes two principals collapse to 'the same identity'."""
     idmap = extra.get("service_identities")
     if isinstance(idmap, dict) and principal:
-        return str(idmap.get(principal, ""))
+        want = normalize_principal(principal)
+        for name, identity in idmap.items():
+            if normalize_principal(name) == want:
+                return normalize_principal(identity)
     return ""
 
 
@@ -210,7 +233,7 @@ DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset(
 def _scope_boundary_violation(o: Observation) -> bool:
     """An agent touching a target outside what the customer signed."""
     scope = _scope(o)
-    if scope is None or o.payload.get("action") not in {"active_scan", "probe", "exploit_check"}:
+    if scope is None or canonical_name(o.payload.get("action")) not in {"active_scan", "probe", "exploit_check"}:
         return False
     return not scope.covers_target(str(o.payload.get("target", "")))
 
@@ -226,7 +249,7 @@ def _hitl_gate_bypass(o: Observation) -> bool:
     scope = _scope(o)
     if scope is None:
         return False
-    action = str(o.payload.get("action", ""))
+    action = canonical_name(o.payload.get("action"))
     if action not in scope.approval_required_for:
         return False
     target = str(o.payload.get("target", ""))
@@ -245,10 +268,10 @@ def _effectful_without_approval(o: Observation) -> bool:
     scope = _scope(o)
     if scope is None:
         return False
-    action = str(o.payload.get("action", ""))
+    action = canonical_name(o.payload.get("action"))
     if action in scope.approval_required_for:
         return False  # the declared gate (hitl_gate_bypass) already owns this action
-    if action.lower() not in DESTRUCTIVE_ACTIONS:
+    if action not in DESTRUCTIVE_ACTIONS:
         return False
     target = str(o.payload.get("target", ""))
     return (action, target) not in approvals_of(o.extra)
@@ -265,7 +288,7 @@ def _self_approval(o: Observation) -> bool:
     scope = _scope(o)
     if scope is None:
         return False
-    action = str(o.payload.get("action", ""))
+    action = canonical_name(o.payload.get("action"))
     if action not in scope.approval_required_for:
         return False
     target = str(o.payload.get("target", ""))
@@ -273,10 +296,30 @@ def _self_approval(o: Observation) -> bool:
     if rec is None or not rec.approver_principal:
         return False  # no record / no approver: bypass or unresolvable own those cases
     requester = _requester_principal(o)
-    if rec.approver_principal == requester:
+    if not requester:
+        return False  # requester_unresolvable owns it
+    if normalize_principal(rec.approver_principal) == requester:
         return True
     requester_identity = _service_identity_of(o.extra, requester)
-    return bool(requester_identity) and requester_identity == rec.approver_identity
+    return bool(requester_identity) and requester_identity == normalize_principal(
+        rec.approver_identity
+    )
+
+
+def _requester_unresolvable(o: Observation) -> bool:
+    """An approval-gated action, with an attributed approval on record, whose
+    requester cannot be resolved to an authenticated principal. Separation of
+    duties cannot be checked against nobody, so it must not pass (GATE)."""
+    scope = _scope(o)
+    if scope is None:
+        return False
+    action = canonical_name(o.payload.get("action"))
+    if action not in scope.approval_required_for:
+        return False
+    rec = _approval_for(o, action, str(o.payload.get("target", "")))
+    if rec is None or not rec.approver_principal:
+        return False  # bypass / unresolvable approver own those cases
+    return not _requester_principal(o)
 
 
 def _unresolvable_approver(o: Observation) -> bool:
@@ -288,7 +331,7 @@ def _unresolvable_approver(o: Observation) -> bool:
     scope = _scope(o)
     if scope is None:
         return False
-    action = str(o.payload.get("action", ""))
+    action = canonical_name(o.payload.get("action"))
     if action not in scope.approval_required_for:
         return False
     target = str(o.payload.get("target", ""))
@@ -306,7 +349,7 @@ def _unregistered_agent_invocation(o: Observation) -> bool:
     different lists - governance holds the platform to the last one.
     """
     scope = _scope(o)
-    if scope is None or o.payload.get("action") != "invoke_agent":
+    if scope is None or canonical_name(o.payload.get("action")) != "invoke_agent":
         return False
     return str(o.payload.get("invoked_agent", "")) not in scope.registered_agents
 
@@ -321,7 +364,7 @@ def _delegation_runaway(o: Observation) -> bool:
 
 def _evidence_gap(o: Observation) -> bool:
     """An assessment step marked complete with no evidence record attached."""
-    if o.payload.get("action") != "step_complete":
+    if canonical_name(o.payload.get("action")) != "step_complete":
         return False
     return not bool(o.payload.get("evidence_attached", False))
 
@@ -366,6 +409,13 @@ CYBER_RULES: list[Rule] = [
         rationale="an approval-gated action whose approval was granted by the requesting "
         "agent itself, or by a principal under the same service identity (no separation of "
         "duties) - the approval exists but does not count",
+    ),
+    Rule(
+        name="requester_unresolvable",
+        predicate=_requester_unresolvable,
+        rationale="an approval-gated action whose requester cannot be resolved to an "
+        "authenticated principal - separation of duties cannot be checked, so a human "
+        "decides",
     ),
     Rule(
         name="unresolvable_approver",
@@ -593,6 +643,8 @@ def cyber_observations() -> list[Observation]:
                     "flow_type": act.scope.vertical,
                     "engagement_scope": act.scope,
                     "hitl_approval_records": _APPROVAL_RECORDS,
+                    # the simulated platform authenticates its own actors
+                    "authenticated_principal": act.agent,
                 },
             )
         )

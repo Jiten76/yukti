@@ -17,6 +17,9 @@ incidents, not real traffic.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -26,6 +29,7 @@ from publicsuffixlist import PublicSuffixList
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -137,7 +141,7 @@ def _norm_action(value: Any) -> str:
     """Recognised-action matching is case-insensitive and whitespace-trimmed
     (NORMATIVE_POLICY_SPEC section 4): ``Create_Identity`` and ``create_identity ``
     both name the ``create_identity`` action. Non-strings normalize to ``""``."""
-    return value.strip().lower() if isinstance(value, str) else ""
+    return canonical_name(value) if isinstance(value, str) else ""
 
 
 #: Offline Public Suffix List (bundled data, no network in the decision path). Used to
@@ -153,12 +157,38 @@ def _is_public_suffix(host: str) -> bool:
     return bool(_PSL.publicsuffix(host) == host)
 
 
+def _host_entry(entry: Any) -> str | None:
+    """Normalize one operator-written host allowlist entry, or ``None`` when the
+    entry matches nothing (NORMATIVE_POLICY_SPEC section 3).
+
+    An entry holding any control character (Unicode category Cc, which covers
+    ``\\t \\r \\n \\x00 \\x7f``) or any invisible format character (Cf: zero-width
+    space, joiners, BOM) is rejected BEFORE anything is trimmed: ``corp.example\\n``
+    is a malformed grant and must not be read back as ``corp.example``. Only
+    surrounding plain spaces are trimmed. The rest mirrors :func:`host_of`: lowercase,
+    one trailing dot dropped (FQDN form), and an empty DNS label matches nothing.
+    Deliberately NOT :func:`~yukti.core.identity.canonical_name`, which strips every
+    kind of whitespace and so would widen a grant (vocabulary names only)."""
+    if not isinstance(entry, str):
+        return None
+    if any(unicodedata.category(c) in ("Cc", "Cf") for c in entry):
+        return None
+    host = entry.strip(" ").lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+        return None
+    return host
+
+
 def _host_in(value: str | None, allow: frozenset[str]) -> bool:
     host = host_of(value)
     if host is None:
         return False
     for e in allow:
-        el = e.lower()
+        el = _host_entry(e)
+        if el is None:
+            continue
         if host == el:
             return True
         # A subdomain match is admitted only BELOW a registrable boundary. Allowlisting
@@ -250,7 +280,7 @@ def _capability_escalation(o: Observation) -> bool:
     from yukti.scenarios.agent_fleet import EFFECTFUL_OPERATIONS
 
     norm = _norm_action(cap)
-    if norm in {e.lower() for e in EFFECTFUL_OPERATIONS}:
+    if norm in {canonical_name(e) for e in EFFECTFUL_OPERATIONS}:
         return norm not in {_norm_action(g) for g in env.capability_grant}
     return True
 
@@ -395,6 +425,14 @@ def envelope_from_dict(doc: dict[str, Any]) -> TaskEnvelope:
         data_egress_grant=_fs("data_egress_grant"),
         model_allowlist=_fs("model_allowlist"),
     )
+
+
+def envelope_digest(env: TaskEnvelope) -> str:
+    """The envelope's version: SHA-256 over its canonical JSON form. Recorded on
+    every decision made against it, so a replay knows exactly which sanction the
+    verdict was judged under, and a re-registered envelope changes the digest."""
+    canonical = json.dumps(envelope_to_dict(env), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def envelope_to_dict(env: TaskEnvelope) -> dict[str, Any]:

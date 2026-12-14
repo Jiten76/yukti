@@ -38,7 +38,11 @@ def _export(*spans: dict[str, Any]) -> dict[str, Any]:
 @pytest.fixture()
 def gate_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False, unbound_agent_decision=Decision.GATE)
+    app = create_app(
+        run_simulator=False,
+        allow_unauthenticated_ingest=True,
+        unbound_agent_decision=Decision.GATE,
+    )
     with TestClient(app) as c:
         yield c
 
@@ -64,7 +68,7 @@ async def test_ingest_error_is_recorded_and_routed_not_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False)
+    app = create_app(run_simulator=False, allow_unauthenticated_ingest=True)
     with TestClient(app) as c:
         # force the pipeline to raise mid-observation
         app.state.runtime.process = AsyncMock(side_effect=RuntimeError("boom"))

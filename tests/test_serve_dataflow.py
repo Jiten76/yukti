@@ -57,7 +57,11 @@ def _worst(results: list[dict[str, Any]]) -> str:
 @pytest.fixture()
 def dataflow_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    app = create_app(run_simulator=False, unbound_agent_decision=Decision.GATE)
+    app = create_app(
+        run_simulator=False,
+        allow_unauthenticated_ingest=True,
+        unbound_agent_decision=Decision.GATE,
+    )
     with TestClient(app) as c:
         # the analyst may report to a permitted sink, but may only egress
         # aggregates - never raw PII (data_egress_grant is the separate grant).

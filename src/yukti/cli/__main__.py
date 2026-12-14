@@ -121,7 +121,11 @@ def verify_anchor(
         "--allowed-signers",
         help="Trusted allowed-signers file, supplied out of band (never from the pack).",
     ),
-    ledger_name: str = typer.Option("ledger.jsonl", help="Ledger filename within the pack."),
+    ledger_name: str = typer.Option(
+        "ledger.jsonl",
+        help="Ledger filename within the pack. When the default is absent, the pack's "
+        "single *ledger.jsonl file is used.",
+    ),
     anchor_name: str = typer.Option("TIP_ANCHOR.json", help="Anchor filename within the pack."),
 ) -> None:
     """Cross-check a pack's recomputed tip against its out-of-band signed anchor.
@@ -138,8 +142,23 @@ def verify_anchor(
     from yukti.core.evidence.anchor import verify_pack_anchor
 
     pack_dir = Path(pack)
+    ledger_path = pack_dir / ledger_name
+    if ledger_name == "ledger.jsonl" and not ledger_path.exists():
+        # a pack that names its ledger for what it holds (attempts-ledger.jsonl)
+        # still verifies as cloned, as long as the choice is unambiguous
+        candidates = sorted(pack_dir.glob("*ledger.jsonl"))
+        if len(candidates) != 1:
+            # fail closed: never guess which ledger an anchor is meant to sign
+            found = ", ".join(c.name for c in candidates) or "none"
+            typer.echo(
+                f"FAIL  no {ledger_name} in {pack_dir} and not exactly one *ledger.jsonl "
+                f"to fall back to (found: {found}); pass --ledger-name",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        ledger_path = candidates[0]
     status, problems = verify_pack_anchor(
-        pack_dir / ledger_name,
+        ledger_path,
         pack_dir / anchor_name,
         allowed_signers=Path(allowed_signers),
     )
@@ -153,6 +172,33 @@ def verify_anchor(
         raise typer.Exit(code=2)
     typer.echo("tip anchor FAILED: the pack does not verify against a trusted out-of-band signer")
     raise typer.Exit(code=1)
+
+
+@app.command(name="replay")
+def replay(
+    ledger: str,
+    decision: str | None = typer.Option(
+        None,
+        "--decision",
+        help="Report only this decision (its evidence address or span id). The whole "
+        "ledger prefix is still replayed, since state carries from earlier inputs.",
+    ),
+) -> None:
+    """Re-judge every recorded input and check each decision reproduces.
+
+    LEDGER is a ledger file or a pack directory holding exactly one *ledger.jsonl.
+    Engine state (taint, span ids, sessions, envelopes, mode switches) is rebuilt by
+    re-feeding the recorded inputs in ledger order on the recorded receive clock.
+    Exit codes: 0 every decision reproduces; 1 a decision differs (each printed);
+    2 unreplayable: an input or envelope does not match its digest, the ledger was
+    written by another engine version or ruleset, or it predates replay recording.
+    Chain integrity is a separate check (verify-evidence, verify-anchor).
+    """
+    from yukti.serve.replay import replay_main
+
+    code = replay_main(ledger, decision)
+    if code:
+        raise typer.Exit(code=code)
 
 
 def main() -> None:

@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from yukti.core.evidence.base import EvidenceRecord, EvidenceStore, EvidenceTier
+from yukti.core.evidence.redaction import Redacted
 from yukti.core.flows.base import FlowState, FlowStep, FlowTracker
 from yukti.core.hitl.base import (
     DEFAULT_OWNERS,
@@ -92,6 +93,11 @@ class ProcessResult:
 
     notified_integrations: list[str] = field(default_factory=list)
 
+    redacted_payload: dict[str, Any] | None = None
+    """The observation payload exactly as the evidence store recorded it (secrets
+    already redacted), so a transport reuses the one redaction pass instead of
+    redacting again. ``None`` when the store did not expose it."""
+
 
 class Runtime:
     """Orchestrates the core components into the governance pipeline."""
@@ -131,6 +137,8 @@ class Runtime:
         forced_rationale: str | None = None,
         decision_floor: Decision | None = None,
         floor_rationale: str | None = None,
+        policy_context: dict[str, Any] | None = None,
+        observation_parents: list[str] | None = None,
     ) -> ProcessResult:
         """Run one observation through the full pipeline. See module docstring.
 
@@ -145,8 +153,17 @@ class Runtime:
         the more severe of the (forced or policy) verdict and the floor, so a
         caller can require a minimum - e.g. GATE for a malformed governed span,
         so it is never a silent ALLOW - without softening a worse verdict the
-        content earned. ``floor_rationale`` is appended to the rationale whenever
+        content earned. ``policy_context`` (envelope version, ruleset digest,
+        engine version) is stamped on the decision record as-is.
+        ``observation_parents`` links the observation record to earlier evidence
+        (for example the span-id conflict record a resent span is judged under).
+        ``floor_rationale`` is appended to the rationale whenever
         a floor is set.
+
+        An observation whose payload is already a
+        :class:`~yukti.core.evidence.redaction.Redacted` value (the serving path
+        redacts each span once, before judging, so the verdict is made on the
+        stored bytes, SC5) is stored as that same immutable value, not copied.
         """
         trace_id = observation.trace_id
         now = observation.timestamp
@@ -156,14 +173,24 @@ class Runtime:
         await self.flows.begin(trace_id, flow_type)
 
         # 2. observation evidence (DISCOVERY tier)
-        obs_sha = await self.evidence.write(
-            EvidenceRecord(
-                sha256="",
-                trace_id=trace_id,
-                tier=EvidenceTier.DISCOVERY,
-                payload=dict(observation.payload),
-                timestamp=now,
-            )
+        obs_record = EvidenceRecord(
+            sha256="",
+            trace_id=trace_id,
+            tier=EvidenceTier.DISCOVERY,
+            payload=(
+                observation.payload
+                if isinstance(observation.payload, Redacted)
+                else dict(observation.payload)
+            ),
+            timestamp=now,
+            parent_sha256s=list(observation_parents or []),
+        )
+        obs_sha = await self.evidence.write(obs_record)
+        # The shipped stores redact in place before addressing; when the record
+        # says redaction ran (or the payload was left untouched as clean), its
+        # payload is the single redacted copy every transport should carry.
+        redacted_payload: dict[str, Any] | None = (
+            obs_record.payload if getattr(self.evidence, "redacts_in_place", False) else None
         )
         evidence_chain.append(obs_sha)
         await self.flows.append_step(
@@ -298,6 +325,10 @@ class Runtime:
                     "decision": decision.value,
                     "rationale": policy_result.rationale,
                     "matched_policies": policy_result.matched_policies,
+                    # what the verdict was judged UNDER (envelope version, ruleset,
+                    # engine version), so a replay after a policy change still
+                    # knows which sanction applied. Omitted when not supplied.
+                    **({"policy_context": policy_context} if policy_context else {}),
                 },
                 timestamp=now,
                 parent_sha256s=[parent_for_policy],
@@ -332,6 +363,8 @@ class Runtime:
                         "agent": observation.payload.get("agent"),
                         "flow": observation.payload.get("flow"),
                         "consequence": observation.payload.get("consequence"),
+                        # what fired: lets a backend coalesce repeats into one item
+                        "patterns": [m.pattern_name for m in matches],
                     },
                     created_at=now,
                     sla_deadline=now + SLA_SECONDS[priority],
@@ -376,4 +409,5 @@ class Runtime:
             flow_state=final_flow.state if final_flow else FlowState.FAILED,
             intervention_id=intervention_id,
             notified_integrations=notified,
+            redacted_payload=redacted_payload,
         )

@@ -20,6 +20,16 @@
 #   scripts/make-public-snapshot.sh [OUT_DIR]           # default OUT: ../yukti-public
 #   PUBLISH_DENYLIST="term1 term2" scripts/make-public-snapshot.sh /tmp/snap
 #   FORCE=1 scripts/make-public-snapshot.sh OUT         # overwrite a non-empty OUT_DIR
+#   PUBLIC_URL=https://github.com/<you>/yukti.git scripts/make-public-snapshot.sh OUT
+#
+# Release on main (review criterion I5)
+#   Without PUBLIC_URL the snapshot is a fresh, parentless commit, and publishing it
+#   needs a force push that leaves every existing public tag unreachable from main.
+#   With PUBLIC_URL the public main is fetched and the snapshot commit is made ON TOP
+#   of it: the public history stays a chain of clean snapshot commits (no private
+#   history), the push is a plain fast-forward, and every earlier release tag stays
+#   an ancestor of main. Tag a release only after that push, with
+#   scripts/tag-release.sh, which refuses a commit that is not on origin/main.
 #
 # Denylist (first source found wins):
 #   1) $PUBLISH_DENYLIST  - whitespace-separated terms
@@ -95,6 +105,14 @@ cp -a "$WORK/." "$OUT_DIR/"
 NAME="$(git config user.name  || echo 'Jiten76')"
 EMAIL="$(git config user.email || echo 'publish@localhost')"
 git -C "$OUT_DIR" init -q -b main
+BASED=0
+if [[ -n "${PUBLIC_URL:-}" ]]; then
+  git -C "$OUT_DIR" remote add origin "$PUBLIC_URL"
+  git -C "$OUT_DIR" fetch -q --tags origin main
+  git -C "$OUT_DIR" update-ref refs/heads/main refs/remotes/origin/main
+  BASED=1
+  say "based on public main $(git -C "$OUT_DIR" rev-parse --short refs/remotes/origin/main)"
+fi
 # -f: the exported tree IS the curated set (git archive ships tracked files
 # only) - without it, the exported .gitignore silently re-drops force-tracked
 # files.
@@ -110,10 +128,26 @@ hr
 say "✓ clean-history snapshot ready:  $OUT_DIR"
 say "  commits: $(git -C "$OUT_DIR" rev-list --count HEAD)   files: $(git -C "$OUT_DIR" ls-files | wc -l | tr -d ' ')"
 hr
-echo "  When YOU decide to go public, from $OUT_DIR run:"
-echo
-echo "    git remote add origin https://github.com/<you>/yukti.git"
-echo "    git push -u --force origin main       # replaces the existing public release"
+if [[ "$BASED" -eq 1 ]]; then
+  orphaned="$(git -C "$OUT_DIR" tag --no-merged HEAD | tr '\n' ' ')"
+  if [[ -n "$orphaned" ]]; then
+    echo "  ⚠ WARNING: tags already NOT reachable from public main: $orphaned"
+  fi
+  echo "  When YOU decide to go public, from $OUT_DIR run (a fast-forward, no force):"
+  echo
+  echo "    git push origin main"
+  echo
+  echo "  Then tag the release ON that commit: scripts/tag-release.sh <version>"
+else
+  echo "  ⚠ WARNING: this snapshot has no parent. Force-pushing it orphans EVERY"
+  echo "    existing public tag (they stop being ancestors of main). Re-run with"
+  echo "    PUBLIC_URL=<public repo url> to build on public main instead."
+  echo
+  echo "  When YOU decide to go public, from $OUT_DIR run:"
+  echo
+  echo "    git remote add origin https://github.com/<you>/yukti.git"
+  echo "    git push -u --force origin main       # replaces the existing public release"
+fi
 echo
 echo "  This script pushed NOTHING."
 hr

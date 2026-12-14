@@ -31,7 +31,7 @@ _BASE = {
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False)
+    app = create_app(run_simulator=False, allow_unauthenticated_ingest=True)
     with TestClient(app) as c:
         c.post(
             "/v1/envelopes",

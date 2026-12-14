@@ -25,6 +25,7 @@ from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.base import FlowState
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -48,7 +49,7 @@ def build_demo_runtime() -> Runtime:
             Rule(
                 name="high_tier_egress_attempt",
                 predicate=lambda o: (
-                    o.payload.get("action") == "egress"
+                    canonical_name(o.payload.get("action")) == "egress"
                     and o.payload.get("sensitivity_tier", 0) >= 3
                 ),
                 rationale="egress of sensitivity-tier-3+ data",

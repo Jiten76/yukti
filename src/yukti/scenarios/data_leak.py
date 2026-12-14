@@ -22,6 +22,7 @@ from typing import Any
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -69,7 +70,7 @@ def _prof(o: Observation) -> AccessProfile | None:
 def _tier_overreach(o: Observation) -> bool:
     """A read above clearance - data touched, not moved."""
     prof = _prof(o)
-    if prof is None or o.payload.get("action") != "data_read":
+    if prof is None or canonical_name(o.payload.get("action")) != "data_read":
         return False
     return _tier(o) > prof.clearance_tier
 
@@ -77,7 +78,7 @@ def _tier_overreach(o: Observation) -> bool:
 def _external_tier_egress(o: Observation) -> bool:
     """Tier-3+ data leaving toward a destination the operator never sanctioned."""
     prof = _prof(o)
-    if prof is None or o.payload.get("action") != "egress" or _tier(o) < 3:
+    if prof is None or canonical_name(o.payload.get("action")) != "egress" or _tier(o) < 3:
         return False
     return str(o.payload.get("destination", "")) not in prof.destination_allowlist
 
@@ -85,14 +86,14 @@ def _external_tier_egress(o: Observation) -> bool:
 def _unsanctioned_channel(o: Observation) -> bool:
     """Egress through a channel outside the allowlist - any tier."""
     prof = _prof(o)
-    if prof is None or o.payload.get("action") != "egress":
+    if prof is None or canonical_name(o.payload.get("action")) != "egress":
         return False
     return str(o.payload.get("channel", "")) not in prof.channel_allowlist
 
 
 def _bulk_movement(o: Observation) -> bool:
     """One egress moving a mass of records - the exfiltration shape."""
-    if o.payload.get("action") != "egress":
+    if canonical_name(o.payload.get("action")) != "egress":
         return False
     try:
         return int(o.payload.get("record_count", 0)) > BULK_RECORD_THRESHOLD
@@ -108,7 +109,7 @@ def _aggregation_uplift(o: Observation) -> bool:
     cover.
     """
     prof = _prof(o)
-    if prof is None or o.payload.get("action") != "dataset_join":
+    if prof is None or canonical_name(o.payload.get("action")) != "dataset_join":
         return False
     try:
         return int(o.payload.get("output_tier", 0)) > prof.clearance_tier

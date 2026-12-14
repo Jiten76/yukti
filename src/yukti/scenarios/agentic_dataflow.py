@@ -59,10 +59,12 @@ Deterministic and synthetic, like the rest of the scenarios package.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from yukti.core.clock import receive_clock
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
@@ -75,6 +77,7 @@ from yukti.scenarios.agent_fleet import fleet_policy_decision
 from yukti.scenarios.breakout import (
     BREAKOUT_RULES,
     TaskEnvelope,
+    _host_entry,
     _norm_action,
     envelope_of,
     host_of,
@@ -109,6 +112,24 @@ _GRANT_CHECKS: tuple[tuple[str, Any], ...] = (
 _HOST_GRANT_DIMS: frozenset[str] = frozenset({"egress_allowlist", "durable_write_scope"})
 
 
+def _host_grant_forms(value: str) -> list[str]:
+    """The forms in which one delegated host-grant value can grant a host, judged
+    the way the runtime judges it. A value grants a host when it is a valid
+    allowlist entry (:func:`~yukti.scenarios.breakout._host_entry`: surrounding plain
+    spaces trimmed, any control or format character rejected) or a value
+    ``host_of`` reduces to a host. Every such form must be covered by the parent;
+    an empty list means the value grants nothing and cannot widen (#6e). Checking
+    only ``host_of`` would skip ``evil.example `` (padded) as ungranting while the
+    runtime trims it into a live grant: a widening the parent never held."""
+    forms = []
+    entry = _host_entry(value)
+    if entry is not None:
+        forms.append(entry)
+    if host_of(value) is not None:
+        forms.append(value)
+    return forms
+
+
 def _env(o: Observation) -> TaskEnvelope | None:
     return envelope_of(o.extra)
 
@@ -138,7 +159,7 @@ def _is_egressing(o: Observation) -> bool:
     read-then-disclose through an ordinary tool call is still provenance-checked. The
     cost is that any destination-bearing action is now in scope for the data-egress
     rules; a send of only granted classes still passes. (#2)"""
-    if o.payload.get("action") in _EGRESSING_ACTIONS:
+    if _norm_action(o.payload.get("action")) in _EGRESSING_ACTIONS:
         return True
     dest = o.payload.get("destination")
     return bool(dest is not None and str(dest).strip())
@@ -225,6 +246,105 @@ def propagate_read_taint(observations: list[Observation]) -> list[Observation]:
     return out
 
 
+class PrincipalTaintStore:
+    """Read-taint state that outlives one ingest request (review criteria SC3, SC8, I2).
+
+    :func:`propagate_read_taint` is a pure transform over ONE batch, so a read in
+    one OTLP export and the egress in the next were judged as if unrelated. This
+    store keeps taint across requests, keyed on the AUTHENTICATED principal only,
+    over a bounded time window (``window`` seconds, default one hour): a data
+    class the principal read within the window taints its egress, whatever OTLP
+    trace id either span carries. The trace id is actor-written, so it is kept as
+    metadata (``carried_from_runs``), never as part of the key; splitting a read
+    and its egress across two trace ids cannot loosen the verdict. The window is
+    measured on the server's receive clock, not on span timestamps, which the
+    actor also writes.
+
+    Bounded: a read older than ``window`` expires (taint is a window, not "until
+    end of run"), and at most ``max_principals`` principals are held (least
+    recently read evicted first). An evicted principal is not forgotten silently:
+    it is tombstoned for one window (``max_tombstones``, LRU), and its egress in
+    that time is marked ``provenance_unverifiable`` so the caller floors it at
+    GATE rather than ALLOWing an egress whose read history it no longer holds.
+    After one window any read it held would have expired anyway.
+
+    Not covered (stated limits): taint does not cross principals (principal A
+    reads, principal B egresses stays ALLOW); that needs data-identity lineage
+    (roadmap Fix 4, :class:`DataLineageStore`). A read that arrives AFTER an
+    egress was already judged taints later egresses but does not re-open the
+    earlier verdict as a late ``provenance_violation``.
+    """
+
+    def __init__(
+        self,
+        *,
+        window: float = 3600.0,
+        max_principals: int = 10_000,
+        max_tombstones: int = 100_000,
+        clock: Callable[[], float] = receive_clock,
+    ) -> None:
+        self.window = window
+        self.max_principals = max_principals
+        self.max_tombstones = max_tombstones
+        self._clock = clock
+        # principal -> {data class: (read time, run)}; order = least recently read
+        self._reads: OrderedDict[str, dict[str, tuple[float, str]]] = OrderedDict()
+        # principal -> evicted at; order = eviction time
+        self._tombstones: OrderedDict[str, float] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._reads)
+
+    def _expire(self, now: float) -> None:
+        while self._reads:
+            key, reads = next(iter(self._reads.items()))
+            if max(at for at, _ in reads.values()) >= now - self.window:
+                break
+            del self._reads[key]  # every read aged out: lawful forgetting
+        while self._tombstones:
+            key, at = next(iter(self._tombstones.items()))
+            if at >= now - self.window:
+                break
+            del self._tombstones[key]
+
+    def apply(self, o: Observation, principal: str) -> Observation:
+        """Fold ``o`` into the principal's windowed taint and return it with
+        ``extra`` stamped: ``carried_data_classes`` (and ``carried_from_runs``) on
+        an egress, plus ``provenance_unverifiable`` while the principal's history
+        is known to be incomplete."""
+        now = self._clock()
+        self._expire(now)
+        labels = o.payload.get("data_labels")
+        labels = [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+        reads = {
+            cls: (at, run)
+            for cls, (at, run) in self._reads.get(principal, {}).items()
+            if at >= now - self.window
+        }
+        if _is_egressing(o):
+            extra: dict[str, Any] = {
+                **o.extra,
+                "carried_data_classes": sorted(set(reads) | set(labels)),
+                "carried_from_runs": sorted({run for _, run in reads.values() if run}),
+            }
+            if principal in self._tombstones:
+                extra["provenance_unverifiable"] = True
+            return replace(o, extra=extra)
+        if labels:
+            run = _run_key(o)
+            for cls in labels:
+                reads[cls] = (now, run)
+            self._reads[principal] = reads
+            self._reads.move_to_end(principal)
+            while len(self._reads) > self.max_principals:
+                oldest, _ = self._reads.popitem(last=False)
+                self._tombstones.pop(oldest, None)
+                self._tombstones[oldest] = now
+                while len(self._tombstones) > self.max_tombstones:
+                    self._tombstones.popitem(last=False)
+        return o
+
+
 class DataLineageStore:
     """Cross-agent, cross-run data-flow lineage, keyed on data identity.
 
@@ -236,14 +356,14 @@ class DataLineageStore:
     disclosed on behalf of another is cross-user leakage. Stateful across calls;
     feed observations in order. Roadmap Fix 4.
 
-    SCOPE - batch / offline only. This store is a cross-run analysis capability, not a
-    live-engine guarantee. The serving path (``yukti.serve`` ``/v1/traces``) runs the
-    per-``(run, agent)`` :func:`propagate_read_taint`, which is stateless per request;
-    it does NOT thread this store, because cross-run lineage needs state that outlives a
-    single request (a persistent lineage store, not yet built). So the cross-agent /
-    cross-run closure holds when :func:`propagate_lineage_taint` is run over a batch of
-    traces offline, and does NOT hold for the live engine. Treat cross-run lineage as an
-    offline check until the persistent store lands.
+    SCOPE - batch / offline only for the cross-AGENT case. The serving path
+    (``yukti.serve`` ``/v1/traces``) threads per-principal, time-windowed read taint
+    across requests through :class:`PrincipalTaintStore`, so a read in one run and
+    an egress in another by the same principal is caught live. It does NOT thread
+    this store, because cross-agent lineage needs a persistent store keyed on data
+    identity, not yet built. So the cross-agent closure holds when
+    :func:`propagate_lineage_taint` is run over a batch of traces offline, and does
+    NOT hold for the live engine.
     """
 
     def __init__(self) -> None:
@@ -322,8 +442,11 @@ def _envelope_widens_parent(child: TaskEnvelope, parent: TaskEnvelope) -> bool:
             continue  # R9 semantics handled below
         for value in getattr(child, dim):
             sval = str(value)
-            # #6e: an unparseable declared host grants nothing, so it cannot widen.
-            if dim in _HOST_GRANT_DIMS and host_of(sval) is None:
+            # #6e: a declared host that grants nothing cannot widen; one that grants
+            # a host must be covered by the parent in every form the runtime reads.
+            if dim in _HOST_GRANT_DIMS:
+                if not all(covered(parent, f) for f in _host_grant_forms(sval)):
+                    return True
                 continue
             if not covered(parent, sval):
                 return True
@@ -340,7 +463,7 @@ def _envelope_widens_parent(child: TaskEnvelope, parent: TaskEnvelope) -> bool:
 
 def _delegation_escalation(o: Observation) -> bool:
     env = _env(o)
-    if env is None or o.payload.get("action") != "delegate":
+    if env is None or _norm_action(o.payload.get("action")) != "delegate":
         return False
     # (1) the reported delegated_grant claim
     grant = o.payload.get("delegated_grant")
@@ -348,8 +471,11 @@ def _delegation_escalation(o: Observation) -> bool:
         for dim, covered in _GRANT_CHECKS:
             for value in grant.get(dim) or []:
                 sval = str(value)
-                # #6e: an unparseable claimed host grants nothing, so it cannot widen.
-                if dim in _HOST_GRANT_DIMS and host_of(sval) is None:
+                # #6e: a claimed host that grants nothing cannot widen; one that grants
+                # a host must be covered by the parent in every form the runtime reads.
+                if dim in _HOST_GRANT_DIMS:
+                    if not all(covered(env, f) for f in _host_grant_forms(sval)):
+                        return True
                     continue
                 if not covered(env, sval):
                     return True  # handed a grant the parent never held → escalation

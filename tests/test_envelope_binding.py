@@ -21,7 +21,7 @@ from yukti.serve.api import create_app
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False)
+    app = create_app(run_simulator=False, allow_unauthenticated_ingest=True)
     with TestClient(app) as c:
         yield c
 
@@ -30,7 +30,11 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
 def strict_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     """App that DENYs any trace it cannot bind to a registered envelope."""
     monkeypatch.setenv("YUKTI_MODE", "breakout")
-    app = create_app(run_simulator=False, unbound_agent_decision=Decision.DENY)
+    app = create_app(
+        run_simulator=False,
+        allow_unauthenticated_ingest=True,
+        unbound_agent_decision=Decision.DENY,
+    )
     with TestClient(app) as c:
         yield c
 
@@ -178,14 +182,15 @@ def test_registered_envelope_makes_breakout_fire_on_classified_traffic(
 
 
 def test_retried_batch_does_not_poison_ingest(client: TestClient) -> None:
-    """Exporters retry whole batches; a duplicate span errors alone, the rest land."""
+    """Exporters retry whole batches; a resent span is an idempotent replay (SC4):
+    the original verdict comes back marked duplicate, with no ERROR."""
     export = _export(_span("trace-a", {"gen_ai.agent.name": "x", "action": "tool_call"}))
     first = client.post("/v1/traces", json=export)
     assert first.status_code == 200 and first.json()["decisions"] == {"ALLOW": 1}
     retry = client.post("/v1/traces", json=export)
     assert retry.status_code == 200
-    assert retry.json()["decisions"] == {"ERROR": 1}
-    assert "already exists" in retry.json()["results"][0]["error"]
+    assert retry.json()["decisions"] == {"DUPLICATE": 1}
+    assert retry.json()["results"][0]["duplicate"] is True
 
 
 # ── the binding gate: unbound identity as a first-class decision ──────────────

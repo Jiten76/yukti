@@ -28,11 +28,15 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,9 +48,22 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from yukti import __version__
+from yukti.core.clock import received_at
 from yukti.core.evidence.base import EvidenceRecord, EvidenceTier
 from yukti.core.evidence.chain_file import ChainFileEvidenceStore
+from yukti.core.evidence.in_memory import InMemoryEvidenceStore
+from yukti.core.evidence.redaction import (
+    DEFAULT_REDACT_KEYS,
+    Redacted,
+    extend_redacted,
+    redact,
+    reprove,
+)
+from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.base import SLA_SECONDS, Intervention, InterventionType, Priority
+from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name, normalize_principal
+from yukti.core.patterns.base import Observation
 from yukti.core.policy.base import Decision
 from yukti.core.runtime.runtime import ProcessResult, Runtime
 from yukti.integrations.opentelemetry import (
@@ -58,11 +75,16 @@ from yukti.integrations.slack import SlackConfig, SlackIntegration
 from yukti.scenarios.agent_fleet import build_fleet_governance
 from yukti.scenarios.agentic_dataflow import (
     DATAFLOW_FAMILIES,
+    PrincipalTaintStore,
     build_dataflow_governance,
     dataflow_observations,
-    propagate_read_taint,
 )
-from yukti.scenarios.breakout import TaskEnvelope, envelope_from_dict, envelope_to_dict
+from yukti.scenarios.breakout import (
+    TaskEnvelope,
+    envelope_digest,
+    envelope_from_dict,
+    envelope_to_dict,
+)
 from yukti.scenarios.cyber_governance import (
     CYBER_FAMILIES,
     build_cyber_governance,
@@ -92,9 +114,22 @@ from yukti.serve.aggregator import (
     page_pending_actions,
 )
 from yukti.serve.breakout import BREAKOUT_PATTERN_FAMILIES, BreakoutSimulator
+from yukti.serve.dedupe import SeenSpan, SeenSpans, payload_digest
 from yukti.serve.fleet import FleetConfig, FleetSimulator
 from yukti.serve.patterns import build_runtime_with_default_governance
+from yukti.serve.record import (
+    ACTIVATION_KEY,
+    ENVELOPE_KEY,
+    INPUT_KEY,
+    SESSION_FINDING_KEY,
+    UnrecordableValue,
+    canonical_json,
+    canonical_sha256,
+    decode_value,
+    encode_value,
+)
 from yukti.serve.scenario_stream import ScenarioSimulator
+from yukti.serve.sessions import SessionTracker
 
 # Rich {id, label, accent} families the dashboard tiles render. Default mode
 # mirrors the five fleet-governance families; breakout mode swaps in the five
@@ -273,14 +308,25 @@ def _json_safe(value: Any) -> Any:
     would be silently dropped - the timeline would stay empty while tiles (fed by
     a REST snapshot) still moved. Sets become sorted lists; everything else is
     passed through.
+
+    A dataclass becomes a dict of its fields, in the same single pass (the
+    result ``asdict`` then this function produced, without ``asdict``'s deep
+    copy of every value first).
     """
+    if type(value) in _JSON_SCALARS:
+        return value
     if isinstance(value, dict):
         return {k: _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
     if isinstance(value, (set, frozenset)):
         return sorted(_json_safe(v) for v in value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _json_safe(getattr(value, f.name)) for f in fields(value)}
     return value
+
+
+_JSON_SCALARS: frozenset[type] = frozenset({str, int, float, bool, type(None)})
 
 
 def _result_to_dict(result: ProcessResult) -> dict[str, Any]:
@@ -288,25 +334,48 @@ def _result_to_dict(result: ProcessResult) -> dict[str, Any]:
 
     ``dataclasses.asdict`` returns ``dict[str, Any]`` and recursively converts
     nested dataclasses; :func:`_json_safe` then makes the whole thing
-    JSON-encodable (sets/frozensets → lists).
+    JSON-encodable (sets/frozensets become lists). The observation is redacted
+    with the same keys and salt the evidence store uses, so a secret ingested
+    over ``/v1/traces`` is never broadcast to a dashboard in the clear: the
+    stored record is already redacted, and this closes the live transport path.
     """
-    return cast("dict[str, Any]", _json_safe(asdict(result)))
+    stored = result.redacted_payload
+    # never deep-copy the raw payload when the stored redacted one replaces it
+    shell = replace(result, redacted_payload=None)
+    if stored is not None:
+        shell = replace(shell, observation=replace(result.observation, payload={}))
+    out = cast("dict[str, Any]", _json_safe(shell))
+    obs = out.get("observation")
+    if isinstance(obs, dict):
+        if stored is not None:
+            # one redaction pass per span: carry the payload exactly as the
+            # evidence store recorded it, and redact only the small remainder.
+            rest = {k: v for k, v in obs.items() if k != "payload"}
+            rest_red, _ = redact(rest, redact_keys=DEFAULT_REDACT_KEYS, salt="yukti-evidence")
+            out["observation"] = {**rest_red, "payload": _json_safe(stored)}
+        else:
+            out["observation"], _ = redact(
+                obs, redact_keys=DEFAULT_REDACT_KEYS, salt="yukti-evidence"
+            )
+    out.pop("redacted_payload", None)
+    return out
 
 
 async def _run_pipeline(
-    runtime: Runtime,
+    state: Any,
     simulator: FleetSimulator | BreakoutSimulator | ScenarioSimulator,
     hub: WebSocketHub,
 ) -> None:
-    """Background task: feed simulator observations through the runtime, broadcast."""
+    """Background task: feed simulator observations through the runtime, broadcast.
+    Each one is recorded and judged like an ingested span (replayable, SC5)."""
     try:
         async for obs in simulator.run():
-            flow_type = obs.extra.get("flow_type", "default")
-            if not isinstance(flow_type, str):
-                flow_type = "default"
             try:
-                result = await runtime.process(obs, flow_type=flow_type)
-                await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
+                at = float(state.clock())
+                with received_at(at):
+                    result = await judge_simulated(state, obs, at)
+                if hub.client_count:
+                    await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
             except Exception:
                 _logger.exception("pipeline: failed to process observation %s", obs.trace_id)
     except asyncio.CancelledError:
@@ -325,21 +394,18 @@ def _build_for_mode(
     Shared by startup and the live mode switch, so the two never drift - and so
     the opt-in ledger/Slack arming applies whichever way a mode is entered.
     """
-    runtime: Runtime
     simulator: _SimAny
+    runtime = _runtime_for_mode(mode)
     if mode == "breakout":
-        runtime = build_fleet_governance()
         simulator = BreakoutSimulator()
         families = BREAKOUT_PATTERN_FAMILIES
         headline = _BREAKOUT_HEADLINE
     elif mode in _SCENARIO_MODES:
         spec = _SCENARIO_MODES[mode]
-        runtime = spec["build"]()
         simulator = ScenarioSimulator(spec["observations"])
         families = spec["families"]
         headline = spec["headline"]
     else:
-        runtime = build_runtime_with_default_governance()
         simulator = FleetSimulator(fleet_config)
         families = DEFAULT_PATTERN_FAMILIES
         headline = _DEFAULT_HEADLINE
@@ -348,6 +414,758 @@ def _build_for_mode(
     if slack_url := os.environ.get("YUKTI_SLACK_WEBHOOK"):
         runtime.integrations.append(SlackIntegration(SlackConfig(webhook_url=HttpUrl(slack_url))))
     return runtime, simulator, families, headline
+
+
+_INGEST_TOKENS_ENV = "YUKTI_INGEST_TOKENS"
+_DEV_UNAUTHENTICATED_ENV = "YUKTI_ALLOW_UNAUTHENTICATED_INGEST"
+_TAINT_WINDOW_ENV = "YUKTI_TAINT_WINDOW_SECONDS"
+_SESSION_IDLE_ENV = "YUKTI_SESSION_IDLE_SECONDS"
+_SESSION_MAX_ENV = "YUKTI_SESSION_MAX_SECONDS"
+
+
+def _parse_ingest_tokens(raw: str) -> dict[str, str]:
+    """Parse ``YUKTI_INGEST_TOKENS`` (``principal=token,principal2=token2``) into
+    a token -> principal map. Split on the first ``=`` so a token may contain one."""
+    out: dict[str, str] = {}
+    for entry in raw.split(","):
+        principal, sep, token = entry.strip().partition("=")
+        if sep and principal.strip() and token.strip():
+            out[token.strip()] = principal.strip()
+    return out
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _authenticated_principal(request: Request) -> str | None:
+    """The ingest caller's identity as the PLATFORM establishes it, never as the
+    span claims it.
+
+    Two operator-registered sources: a bearer token (``Authorization: Bearer``)
+    mapped through ``ingest_principals``, or a client-certificate subject that a
+    trusted TLS-terminating proxy forwards in ``trusted_cert_header`` and that is
+    mapped through ``cert_principals``. The header source is only as strong as the
+    proxy: it must strip any client-supplied copy of that header. Returns ``None``
+    when no registered credential is presented.
+    """
+    state = request.app.state
+    auth = request.headers.get("authorization", "")
+    scheme, _, presented = auth.partition(" ")
+    if scheme.lower() == "bearer" and presented:
+        match: str | None = None
+        for token, principal in state.ingest_principals.items():
+            # compare every entry in constant time; never short-circuit on a hit
+            if hmac.compare_digest(token.encode(), presented.strip().encode()):
+                match = principal
+        if match is not None:
+            return match
+    header = state.trusted_cert_header
+    if header:
+        subject = request.headers.get(header, "").strip()
+        if subject and subject in state.cert_principals:
+            return str(state.cert_principals[subject])
+    return None
+
+
+async def _record_span_conflict(
+    runtime: Runtime,
+    obs: Observation,
+    first_digest: str,
+    new_digest: str,
+    principal: str | None,
+    claimed: str,
+    policy_context: dict[str, Any],
+    first_evidence: str | None,
+) -> tuple[str, str]:
+    """Two different payloads claim one span id: record the conflict as evidence
+    (parented to the original decision) and route it to a human. Returns the
+    conflict record's sha and the work item id.
+
+    The conflict only ADDS to judgment (criteria I2, SC4): the caller still runs
+    the new payload through the full engine and floors it at GATE, so reusing a
+    benign span's id can never soften the verdict the new content earns."""
+    rationale = (
+        f"span_id_conflict: span {obs.trace_id!r} was already judged with different "
+        "content; the resent payload is not the action that was decided"
+    )
+    sha = await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=obs.trace_id,
+            tier=EvidenceTier.DECISION_GRADE,
+            payload={
+                "decision": Decision.GATE.value,
+                "rationale": rationale,
+                "span_id_conflict": True,
+                "first_payload_digest": first_digest,
+                "new_payload_digest": new_digest,
+                "agent": principal or claimed,
+                "claimed_agent": claimed,
+                "authenticated_principal": principal,
+                "policy_context": policy_context,
+            },
+            timestamp=obs.timestamp,
+            parent_sha256s=[first_evidence] if first_evidence else [],
+        )
+    )
+    iv = f"{obs.trace_id}-span-conflict-{new_digest[:12]}"
+    try:
+        await runtime.hitl.enqueue(
+            Intervention(
+                intervention_id=iv,
+                flow_id=obs.trace_id,
+                intervention_type=InterventionType.REVIEW,
+                priority=Priority.HIGH,
+                payload={
+                    "decision": Decision.GATE.value,
+                    "rationale": rationale,
+                    "evidence_sha256": sha,
+                    "agent": principal or claimed,
+                },
+                created_at=obs.timestamp,
+                sla_deadline=obs.timestamp + SLA_SECONDS[Priority.HIGH],
+                assigned_to="risk-officer-oncall",
+            )
+        )
+    except ValueError:
+        # the same conflicting payload resent: one work item already covers it
+        _logger.info("ingest: span conflict %s already queued", iv)
+    return sha, iv
+
+
+@dataclass(frozen=True)
+class StateLimits:
+    """Bounds on every structure the served engine keeps per span (review
+    criterion SC2), so memory stops growing in a long session instead of growing
+    with history. Defaults keep a recent window of a few OTLP export batches;
+    the durable ledger (``YUKTI_EVIDENCE_PATH``) is never capped, and a pending
+    human work item is never evicted (repeats coalesce instead)."""
+
+    evidence_window: int = 2_048
+    terminal_flows: int = 1_024
+    terminal_flow_ttl: float = 3_600.0
+    seen_spans: int = 2_048
+    seen_span_ttl: float = 600.0
+    taint_principals: int = 4_096
+    #: read-taint window in seconds (owner-set; env ``YUKTI_TAINT_WINDOW_SECONDS``)
+    taint_window: float = 3_600.0
+    resolved_interventions: int = 1_024
+    pending_per_principal: int = 256
+    spans_per_export: int = 10_000
+    #: session age (SC8): a principal idle longer than this ends its session
+    #: (owner-set; env ``YUKTI_SESSION_IDLE_SECONDS``)
+    session_idle: float = 1_800.0
+    #: a session older than this is a ``session_age_exceeded`` finding and a KRI,
+    #: never a verdict change (owner-set; env ``YUKTI_SESSION_MAX_SECONDS``;
+    #: ``None`` tracks and reports age without the finding)
+    session_max: float | None = 28_800.0
+    session_principals: int = 4_096
+
+
+def _apply_limits(runtime: Runtime, limits: StateLimits) -> None:
+    if isinstance(runtime.flows, InMemoryFlowTracker):
+        runtime.flows.max_terminal = limits.terminal_flows
+        runtime.flows.terminal_ttl = limits.terminal_flow_ttl
+    if isinstance(runtime.hitl, InMemoryHITLBackend):
+        runtime.hitl.coalesce = True
+        runtime.hitl.max_pending_per_principal = limits.pending_per_principal
+        runtime.hitl.max_resolved = limits.resolved_interventions
+    if type(runtime.evidence) is InMemoryEvidenceStore or isinstance(
+        runtime.evidence, ChainFileEvidenceStore
+    ):
+        # the in-memory index is a window; a ledger FILE is never capped (older
+        # records are read back from it, and duplicate detection stays exact)
+        runtime.evidence.max_records = limits.evidence_window
+
+
+def _ruleset_digest(runtime: Runtime) -> str:
+    """SHA-256 over the armed rules (name + rationale) and policy names: changes
+    whenever the governance logic a verdict runs through changes."""
+    rules = getattr(runtime.detector, "_rules", [])
+    policies = getattr(runtime.policy, "_predicates", {})
+    doc = {
+        "rules": sorted([str(getattr(r, "name", "")), str(getattr(r, "rationale", ""))] for r in rules),
+        "policies": sorted(str(n) for n in policies),
+    }
+    canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# ── the judged path, shared by the server and ``yukti replay`` (criterion SC5) ──
+#
+# ``state`` is any object carrying the governance domain's live state as
+# attributes: ``runtime``, ``mode``, ``taint``, ``seen_spans``, ``sessions``,
+# ``envelopes``, ``envelope_digests``, ``governance_bundle``,
+# ``unbound_agent_decision`` and ``allow_unauthenticated_ingest``. The server
+# passes ``app.state``; replay passes a fresh namespace. One code path, so a
+# replay judges exactly the way the server did.
+
+
+def _runtime_for_mode(mode: str) -> Runtime:
+    """The governance runtime for ``mode``, with its default in-memory stores."""
+    if mode == "breakout":
+        return build_fleet_governance()
+    if mode in _SCENARIO_MODES:
+        return cast(Runtime, _SCENARIO_MODES[mode]["build"]())
+    return build_runtime_with_default_governance()
+
+
+def install_domain(state: Any, mode: str, runtime: Runtime, limits: StateLimits) -> None:
+    """Make ``runtime`` the live domain for ``mode`` with empty engine state."""
+    _apply_limits(runtime, limits)
+    state.runtime = runtime
+    # the governance version every decision in this mode is judged under
+    # redacted once, here: every decision record nests this same proven value,
+    # so the store recognises it and does not walk it per decision
+    state.governance_bundle = _redact_for_judging(
+        runtime,
+        {"mode": mode, "yukti_version": __version__, "ruleset_sha256": _ruleset_digest(runtime)},
+    )
+    state.mode = mode
+    state.envelopes = {}
+    state.envelope_digests = {}
+    # cross-request read taint (SC3): reset with the domain, like envelopes
+    state.taint = PrincipalTaintStore(
+        window=limits.taint_window, max_principals=limits.taint_principals
+    )
+    # span ids already judged, for idempotent exporter retries (SC4)
+    state.seen_spans = SeenSpans(max_spans=limits.seen_spans, ttl=limits.seen_span_ttl)
+    # session age per authenticated principal (SC8)
+    state.sessions = SessionTracker(
+        idle=limits.session_idle,
+        max_age=limits.session_max,
+        max_principals=limits.session_principals,
+    )
+
+
+def mark_activated(state: Any, limits: StateLimits, at: float) -> None:
+    """Note that the domain went live at ``at``. The activation record is written
+    just before the domain's first recorded event (:func:`_ensure_activation`),
+    so an idle server's ledger stays empty and the record still precedes
+    everything judged under it."""
+    state.pending_activation = (limits, at)
+
+
+async def _ensure_activation(state: Any) -> None:
+    pending = getattr(state, "pending_activation", None)
+    if pending is None:
+        return
+    state.pending_activation = None
+    await record_activation(state, *pending)
+
+
+async def record_activation(state: Any, limits: StateLimits, at: float) -> str:
+    """Evidence that a governance domain went live with empty state at ``at``:
+    the replay starting point."""
+    runtime: Runtime = state.runtime
+    return await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=f"activation-{state.mode}-{at!r}",
+            tier=EvidenceTier.DECISION_GRADE,
+            payload={
+                ACTIVATION_KEY: state.mode,
+                "governance_bundle": state.governance_bundle,
+                "state_limits": asdict(limits),
+                "received_at": at,
+            },
+            timestamp=at,
+        )
+    )
+
+
+async def register_envelope_doc(
+    state: Any, doc: dict[str, Any], at: float
+) -> tuple[str, TaskEnvelope, str]:
+    """Register an operator-declared envelope and evidence it with its canonical
+    bytes, so a replay can recover the envelope from its digest."""
+    agent = str(doc.get("agent", "")).strip()
+    env = envelope_from_dict(doc)
+    key = normalize_principal(agent)
+    digest = envelope_digest(env)
+    # keyed by the normalized principal, matching how ingest looks it up
+    state.envelopes[key] = env
+    state.envelope_digests[key] = digest
+    runtime: Runtime = state.runtime
+    await _ensure_activation(state)
+    await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=f"envelope-{key}-{digest[:12]}",
+            tier=EvidenceTier.DECISION_GRADE,
+            payload={
+                ENVELOPE_KEY: key,
+                "envelope_sha256": digest,
+                "envelope": envelope_to_dict(env),
+                "governance_bundle": state.governance_bundle,
+                "received_at": at,
+            },
+            timestamp=at,
+        )
+    )
+    return key, env, digest
+
+
+def _redaction_of(runtime: Runtime) -> tuple[bool, frozenset[str], str]:
+    store = runtime.evidence
+    if isinstance(store, InMemoryEvidenceStore):
+        return store._redact_secrets, store._redact_keys, store._redact_salt
+    return True, DEFAULT_REDACT_KEYS, "yukti-evidence"
+
+
+def _redact_for_judging(runtime: Runtime, payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact a payload ONCE, with the evidence store's own settings, BEFORE it is
+    judged: the engine judges exactly the bytes the ledger stores (no verdict may
+    rest on pre-redaction bytes a replay cannot see). The result is a
+    :class:`Redacted` value, which every later store write recognises and does
+    not walk again."""
+    on, keys, salt = _redaction_of(runtime)
+    # canonical JSON first, so what is judged is exactly what a reload reproduces
+    canonical = cast("dict[str, Any]", json.loads(canonical_json(payload)))
+    if not on:
+        return canonical  # the store keeps payloads as given; so is the judgment
+    red, _ = redact(canonical, redact_keys=keys, salt=salt)
+    return cast(Redacted, red)
+
+
+def _reprove(runtime: Runtime, payload: dict[str, Any], paths: list[str]) -> dict[str, Any]:
+    """A recorded (already redacted) payload, for replay. It is walked in full
+    and must come back unchanged (redaction is idempotent), so the recorded
+    content is proven redacted; its recorded paths are kept as recorded."""
+    on, keys, salt = _redaction_of(runtime)
+    if not on:
+        return payload
+    try:
+        return reprove(payload, paths, redact_keys=keys, salt=salt)
+    except ValueError as exc:
+        raise UnrecordableValue(f"recorded payload is not redacted content: {exc}") from exc
+
+
+def _extend(runtime: Runtime, payload: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """``payload`` with ``fields`` added; when ``payload`` is a proof, only the new
+    fields are redacted and the result is still a proof."""
+    if isinstance(payload, Redacted):
+        _, keys, salt = _redaction_of(runtime)
+        return extend_redacted(payload, fields, redact_keys=keys, salt=salt)
+    return {**payload, **fields}
+
+
+def _observation_doc(obs: Observation) -> dict[str, Any]:
+    return {
+        "trace_id": obs.trace_id,
+        "payload": obs.payload,
+        "timestamp": obs.timestamp,
+        "source": obs.source,
+        "extra": encode_value(obs.extra),
+    }
+
+
+def _observation_from_doc(doc: dict[str, Any]) -> Observation:
+    return Observation(
+        trace_id=str(doc["trace_id"]),
+        payload=dict(doc["payload"]),
+        timestamp=float(doc["timestamp"]),
+        source=str(doc["source"]),
+        extra=dict(decode_value(doc["extra"])),
+    )
+
+
+async def _write_input(state: Any, doc: dict[str, Any], at: float) -> tuple[str, str]:
+    """Record one judged input. Returns ``(input_sha256, evidence address)``."""
+    runtime: Runtime = state.runtime
+    await _ensure_activation(state)
+    input_sha = canonical_sha256(doc)
+    sha = await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=f"input-{doc['observation']['trace_id']}",
+            tier=EvidenceTier.DISCOVERY,
+            payload={INPUT_KEY: doc, "input_sha256": input_sha},
+            timestamp=at,
+        )
+    )
+    return input_sha, sha
+
+
+def _replay_context(
+    base: dict[str, Any], input_sha: str, input_ev: str, at: float
+) -> dict[str, Any]:
+    return {**base, "input_sha256": input_sha, "input_evidence_sha256": input_ev, "received_at": at}
+
+
+async def _record_session_finding(
+    runtime: Runtime, finding: dict[str, Any], trace_id: str, ctx: dict[str, Any], input_ev: str
+) -> str:
+    """A session past the owner-set maximum: one evidenced finding, no verdict change."""
+    return await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=trace_id,
+            tier=EvidenceTier.DECISION_GRADE,
+            payload={SESSION_FINDING_KEY: True, **finding, "policy_context": ctx},
+            timestamp=float(ctx["received_at"]),
+            parent_sha256s=[input_ev],
+        )
+    )
+
+
+async def judge_span(
+    state: Any,
+    raw: Observation,
+    principal: str | None,
+    at: float,
+    *,
+    recorded: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], ProcessResult | None]:
+    """Judge one ingested span. Returns the receipt entry and, when the engine
+    ran, its :class:`ProcessResult` (for the live broadcast).
+
+    ``recorded`` is a replayed ``ingest_input`` document: its payload is already
+    redacted and its binding configuration replaces the live one."""
+    runtime: Runtime = state.runtime
+    if recorded is None:
+        judged = _redact_for_judging(runtime, raw.payload)
+        obs = replace(raw, payload=judged)
+    else:
+        obs = _observation_from_doc(recorded["observation"])
+        judged = _reprove(runtime, obs.payload, list(recorded["redactions"]))
+        obs = replace(obs, payload=judged)
+    redactions = list(judged.paths) if isinstance(judged, Redacted) else []
+    unbound: Decision | None = state.unbound_agent_decision
+    dev_unauthenticated = bool(state.allow_unauthenticated_ingest)
+    input_doc = {
+        "kind": "span",
+        "observation": _observation_doc(obs),
+        "redactions": redactions,
+        "principal": principal,
+        "received_at": at,
+        "unbound_agent_decision": unbound.value if unbound is not None else None,
+        "allow_unauthenticated_ingest": dev_unauthenticated,
+    }
+    dataflow = getattr(state, "mode", "") == "dataflow"
+    taint: PrincipalTaintStore = state.taint
+    seen: SeenSpans = state.seen_spans
+    sessions: SessionTracker = state.sessions
+    bundle: dict[str, Any] = state.governance_bundle
+    env_digests: dict[str, str] = state.envelope_digests
+    envelopes: dict[str, TaskEnvelope] = state.envelopes
+
+    claimed = str(obs.payload.get("agent", ""))
+    forced: Decision | None = None
+    forced_rationale: str | None = None
+    floor: Decision | None = None
+    floor_rationale: str | None = None
+    bind_key: str | None
+    if principal is not None:
+        # judge the span as the authenticated principal; keep the claim
+        # on record beside it so a mismatch is evidenced, not erased.
+        bind_key = principal
+        obs = replace(
+            obs,
+            payload=_extend(
+                runtime,
+                obs.payload,
+                {"agent": principal, "claimed_agent": claimed, "authenticated_principal": principal},
+            ),
+            # the operator channel: rules read identity from extra, which
+            # the actor's telemetry cannot write.
+            extra={**obs.extra, "authenticated_principal": principal},
+        )
+        if claimed and normalize_principal(claimed) != normalize_principal(principal):
+            floor = Decision.GATE
+            floor_rationale = f"identity_mismatch: claimed {claimed!r}, authenticated {principal!r}"
+    else:
+        obs = replace(
+            obs,
+            payload=_extend(
+                runtime, obs.payload, {"claimed_agent": claimed, "authenticated_principal": None}
+            ),
+            extra={
+                **{k: v for k, v in obs.extra.items() if k != "authenticated_principal"},
+                **({"identity_source": "claimed"} if dev_unauthenticated else {}),
+            },
+        )
+        # dev switch only: bind by the claimed name, as before
+        bind_key = claimed if dev_unauthenticated else None
+    env_key = normalize_principal(bind_key) if bind_key else ""
+    policy_context: dict[str, Any] = {
+        "envelope_agent": env_key or None,
+        "envelope_sha256": env_digests.get(env_key) if env_key else None,
+        "governance_bundle": bundle,
+    }
+    # Exporter retries (SC4): the same span id with the same content is an
+    # idempotent replay; with different content it is a conflict to GATE.
+    span_key = obs.trace_id
+    digest = payload_digest(obs.payload)
+    prior = seen.get(span_key)
+    conflict_with: SeenSpan | None = None
+    if prior is not None and prior.digest != digest:
+        # Span-id reuse with new content (I2, SC4). The new payload is
+        # judged in full under its own derived id, floored at GATE; the
+        # same conflicting payload resent is an idempotent replay of
+        # THAT judgment.
+        derived = f"{span_key}:conflict:{digest[:12]}"
+        again = seen.get(derived)
+        if again is None:
+            conflict_with = prior
+        span_key, prior = derived, again
+    if prior is not None and prior.digest == digest:
+        # Nothing is written for an idempotent resend: the receipt points at
+        # the original decision record, which is itself replayable.
+        return (
+            {
+                "trace_id": span_key,
+                "decision": prior.decision,
+                "patterns": list(prior.patterns),
+                "duplicate": True,
+                "evidence_sha256": prior.evidence_sha256,
+                "policy_context": policy_context,
+                "authenticated_principal": principal,
+                "claimed_agent": claimed,
+            },
+            None,
+        )
+    # Not a duplicate: this input is judged, so it is recorded first.
+    input_sha, input_ev = await _write_input(state, input_doc, at)
+    policy_context = _replay_context(policy_context, input_sha, input_ev, at)
+    conflict: dict[str, Any] | None = None
+    obs_parents: list[str] = [input_ev]
+    if conflict_with is not None:
+        conflict_sha, conflict_iv = await _record_span_conflict(
+            runtime,
+            obs,
+            conflict_with.digest,
+            digest,
+            principal,
+            claimed,
+            policy_context,
+            conflict_with.evidence_sha256,
+        )
+        conflict = {
+            "span_id": obs.trace_id,
+            "conflict_evidence_sha256": conflict_sha,
+            "conflict_intervention_id": conflict_iv,
+            "first_evidence_sha256": conflict_with.evidence_sha256,
+        }
+        obs_parents = [conflict_sha, input_ev]
+        note = (
+            f"span_id_conflict: span {obs.trace_id!r} was already judged with "
+            "different content; this payload is judged on its own"
+        )
+        floor = Decision.GATE
+        floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
+        obs = replace(
+            obs,
+            trace_id=span_key,
+            payload=_extend(runtime, obs.payload, {"span_id_conflict_with": obs.trace_id}),
+        )
+    # Session age (SC8): continuous activity of the authenticated principal
+    # (or, under the dev switch only, the claimed name). Detect, not enforce.
+    session_key = (
+        normalize_principal(principal)
+        if principal is not None
+        else (normalize_principal(claimed) if dev_unauthenticated and claimed else "")
+    )
+    finding = sessions.observe(session_key) if session_key else None
+    if dataflow:
+        obs = taint.apply(obs, normalize_principal(bind_key or claimed))
+        if obs.extra.get("provenance_unverifiable"):
+            floor = Decision.GATE
+            note = (
+                "provenance_unverifiable: this principal's read history was "
+                "evicted from the bounded taint store within the taint window, "
+                "so the egress cannot be cleared"
+            )
+            floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
+    # bind the principal's registered envelope, if the operator declared
+    # one - this is what lets breakout patterns judge real traffic.
+    env = envelopes.get(normalize_principal(bind_key)) if bind_key else None
+    # a span that declares the governance contract but is missing a field
+    # the engine judges cannot be trusted. It FLOORS the verdict at GATE
+    # (route to a human, never a silent ALLOW) without capping it: the
+    # content is still judged against the envelope, so dropping a required
+    # field (e.g. the egress destination) can never be gentler than
+    # declaring an out-of-scope one.
+    if obs.payload.get(CONTRACT_ATTR):
+        violation = validate_contract_span(obs.payload)
+        if violation is not None:
+            floor = Decision.GATE
+            contract_note = f"telemetry_contract_violation: {violation}"
+            floor_rationale = f"{floor_rationale}; {contract_note}" if floor_rationale else contract_note
+    if env is not None:
+        extra = {**obs.extra, "task_envelope": env}
+        # Stamp the child's declared envelope on a delegate span so the governor can
+        # check the child's real authority against the parent, not only the
+        # self-reported delegated_grant claim (R8 / F6).
+        if canonical_name(obs.payload.get("action")) == "delegate":
+            child_env = envelopes.get(normalize_principal(obs.payload.get("child_agent", "")))
+            if child_env is not None:
+                extra["child_envelope"] = child_env
+        obs = replace(obs, extra=extra)
+    elif principal is None and not dev_unauthenticated:
+        # no platform credential: the claimed name binds nothing, and
+        # the span is never silently ALLOWed.
+        forced = unbound or Decision.GATE
+        forced_rationale = (
+            f"unauthenticated ingest: claimed agent {claimed or '(unnamed)'!r} "
+            "presented no registered credential - unbound identity"
+        )
+    elif unbound is not None:
+        # binding gate: a trace we cannot bind to a registered envelope
+        # gets a first-class decision, not a silent ALLOW.
+        forced = unbound
+        agent_name = str(obs.payload.get("agent", "")) or "(unnamed)"
+        forced_rationale = f"no registered envelope for agent {agent_name!r} - unbound identity"
+    flow_type = obs.extra.get("flow_type", "otel-traces")
+    if not isinstance(flow_type, str):
+        flow_type = "otel-traces"
+    entry: dict[str, Any]
+    result: ProcessResult | None = None
+    # per-span isolation: real exporters retry whole batches, so one
+    # duplicate or malformed span must not poison the rest.
+    try:
+        result = await runtime.process(
+            obs,
+            flow_type=flow_type,
+            forced_decision=forced,
+            forced_rationale=forced_rationale,
+            decision_floor=floor,
+            floor_rationale=floor_rationale,
+            policy_context=policy_context,
+            observation_parents=obs_parents,
+        )
+    except Exception as exc:
+        entry = await _record_ingest_error(runtime, obs, exc, policy_context, input_ev)
+    else:
+        patterns = [m.pattern_name for m in result.pattern_matches]
+        if conflict is not None:
+            patterns.append("span_id_conflict")
+        seen.remember(
+            span_key,
+            digest,
+            result.decision.name,
+            patterns,
+            result.evidence_chain[-1] if result.evidence_chain else None,
+        )
+        entry = {
+            "trace_id": result.trace_id,
+            "decision": result.decision.name,
+            "patterns": patterns,
+            "envelope_bound": env is not None,
+            "envelope_sha256": policy_context["envelope_sha256"],
+            "authenticated_principal": principal,
+            "claimed_agent": claimed,
+        }
+        if conflict is not None:
+            entry.update(conflict)
+            entry["evidence_sha256"] = result.evidence_chain[-1]
+            entry["intervention_id"] = result.intervention_id
+    if finding is not None:
+        entry["session_age_exceeded"] = await _record_session_finding(
+            runtime, finding, obs.trace_id, policy_context, input_ev
+        )
+    return entry, result
+
+
+async def _record_ingest_error(
+    runtime: Runtime, obs: Observation, exc: Exception, policy_context: dict[str, Any], input_ev: str
+) -> dict[str, Any]:
+    """Never silently drop a span: a pipeline error is recorded as first-class
+    evidence and routed to a human at CRITICAL, so an ingest/governance failure
+    is governed, not just counted. The recording is itself guarded - a failure to
+    record must not poison the rest of the batch."""
+    err_detail: dict[str, Any] = {"trace_id": obs.trace_id, "decision": "ERROR", "error": str(exc)}
+    try:
+        err_sha = await runtime.evidence.write(
+            EvidenceRecord(
+                sha256="",
+                trace_id=obs.trace_id,
+                tier=EvidenceTier.DECISION_GRADE,
+                payload={
+                    "ingest_error": str(exc),
+                    "agent": obs.payload.get("agent"),
+                    "policy_context": policy_context,
+                },
+                timestamp=obs.timestamp,
+                parent_sha256s=[input_ev],
+            )
+        )
+        err_iv = f"{obs.trace_id}-ingest-error-{err_sha[:12]}"
+        await runtime.hitl.enqueue(
+            Intervention(
+                intervention_id=err_iv,
+                flow_id=obs.trace_id,
+                intervention_type=InterventionType.ESCALATION,
+                priority=Priority.CRITICAL,
+                payload={
+                    "decision": "ERROR",
+                    "rationale": f"ingest/pipeline error - span routed to a human, not dropped: {exc}",
+                    "evidence_sha256": err_sha,
+                    "agent": obs.payload.get("agent"),
+                },
+                created_at=obs.timestamp,
+                sla_deadline=obs.timestamp + SLA_SECONDS[Priority.CRITICAL],
+                assigned_to="risk-officer-oncall",
+            )
+        )
+        err_detail["evidence_sha256"] = err_sha
+        err_detail["intervention_id"] = err_iv
+    except Exception:
+        # recording is best-effort: a failure to record must not
+        # poison the rest of the batch, but it is never silent.
+        _logger.exception("ingest: failed to record the pipeline error for %s", obs.trace_id)
+    return err_detail
+
+
+async def judge_simulated(
+    state: Any, raw: Observation, at: float, *, recorded: dict[str, Any] | None = None
+) -> ProcessResult:
+    """Judge one built-in simulator observation, recorded like an ingested span
+    so demo traffic on a ledger is replayable too."""
+    runtime: Runtime = state.runtime
+    if recorded is None:
+        judged = _redact_for_judging(runtime, raw.payload)
+        obs = replace(raw, payload=judged)
+    else:
+        obs = _observation_from_doc(recorded["observation"])
+        judged = _reprove(runtime, obs.payload, list(recorded["redactions"]))
+        obs = replace(obs, payload=judged)
+    redactions = list(judged.paths) if isinstance(judged, Redacted) else []
+    try:
+        obs_doc = _observation_doc(obs)
+        unrecordable: str | None = None
+    except UnrecordableValue as exc:
+        # judged all the same; the ledger says plainly this input cannot be replayed
+        obs_doc = {**_observation_doc(replace(obs, extra={})), "extra": None}
+        unrecordable = str(exc)
+    doc: dict[str, Any] = {
+        "kind": "simulated",
+        "observation": obs_doc,
+        "redactions": redactions,
+        "principal": None,
+        "received_at": at,
+    }
+    if unrecordable is not None:
+        doc["unrecordable"] = unrecordable
+    input_sha, input_ev = await _write_input(state, doc, at)
+    env = obs.extra.get("task_envelope")
+    ctx = _replay_context(
+        {
+            "envelope_sha256": envelope_digest(env) if isinstance(env, TaskEnvelope) else None,
+            "governance_bundle": state.governance_bundle,
+        },
+        input_sha,
+        input_ev,
+        at,
+    )
+    flow_type = obs.extra.get("flow_type", "default")
+    return await runtime.process(
+        obs,
+        flow_type=flow_type if isinstance(flow_type, str) else "default",
+        policy_context=ctx,
+        observation_parents=[input_ev],
+    )
 
 
 def _get_runtime(request: Request) -> Runtime:
@@ -363,6 +1181,12 @@ def create_app(
     fleet_config: FleetConfig | None = None,
     run_simulator: bool = True,
     unbound_agent_decision: Decision | None = None,
+    ingest_principals: Mapping[str, str] | None = None,
+    trusted_cert_header: str | None = None,
+    cert_principals: Mapping[str, str] | None = None,
+    allow_unauthenticated_ingest: bool | None = None,
+    state_limits: StateLimits | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Build the FastAPI app.
 
@@ -374,7 +1198,37 @@ def create_app(
     first-class, evidenced verdict instead of being silently ALLOWed (the
     default, ``None``, preserves that pass-through). Set it to ``Decision.DENY``
     for a strict deployment that governs only traffic it can bind.
+
+    Ingest identity comes from the platform, not from the span. A span's
+    ``gen_ai.agent.name`` / ``service.name`` is a claim the emitting process
+    writes about itself, so it never selects the envelope. ``/v1/traces`` binds
+    the envelope registered for the AUTHENTICATED principal: a bearer token
+    mapped through ``ingest_principals`` (token -> principal; default from
+    ``YUKTI_INGEST_TOKENS="principal=token,..."``), or a client-certificate
+    subject forwarded by a trusted proxy in ``trusted_cert_header`` and mapped
+    through ``cert_principals``. A span whose claimed agent differs from the
+    authenticated principal is floored at GATE (``identity_mismatch``). A request
+    with no registered credential binds nothing and gets ``unbound_agent_decision``
+    (GATE when that is unset), never a silent ALLOW.
+
+    ``allow_unauthenticated_ingest`` (default from
+    ``YUKTI_ALLOW_UNAUTHENTICATED_INGEST``, OFF) restores the old behaviour of
+    binding by the claimed agent name, for local demos and tests only. It is a
+    development switch: with it on, any process can claim any agent's envelope.
+
+    ``clock`` is the server receive clock (default: wall clock). It is read once
+    per request, recorded on the ledger, and is the only time any verdict-bearing
+    state reads, so ``yukti replay`` reproduces every decision (SC5).
     """
+
+    limits = state_limits or StateLimits()
+    if state_limits is None:
+        if window_env := os.environ.get(_TAINT_WINDOW_ENV):
+            limits = replace(limits, taint_window=float(window_env))
+        if idle_env := os.environ.get(_SESSION_IDLE_ENV):
+            limits = replace(limits, session_idle=float(idle_env))
+        if max_env := os.environ.get(_SESSION_MAX_ENV):
+            limits = replace(limits, session_max=float(max_env))
 
     async def activate_mode(app: FastAPI, mode: str) -> None:
         """Swap the live governance domain: tear down the current pipeline, build
@@ -394,14 +1248,14 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await old_task
         runtime, simulator, families, headline = _build_for_mode(mode, fleet_config)
-        app.state.runtime = runtime
+        # runtime, bundle, envelopes, taint, seen spans, sessions: all fresh
+        install_domain(app.state, mode, runtime, limits)
+        mark_activated(app.state, limits, float(app.state.clock()))
         app.state.simulator = simulator
-        app.state.mode = mode
         app.state.pattern_families = families
         app.state.headline_vocab = headline
-        app.state.envelopes = {}
         app.state.task = (
-            asyncio.create_task(_run_pipeline(runtime, simulator, app.state.hub))
+            asyncio.create_task(_run_pipeline(app.state, simulator, app.state.hub))
             if run_simulator
             else None
         )
@@ -433,6 +1287,20 @@ def create_app(
     # App-level config, persistent across mode switches (activate_mode resets
     # only the domain-specific state - runtime, envelopes, simulator).
     app.state.unbound_agent_decision = unbound_agent_decision
+    app.state.state_limits = limits
+    app.state.clock = clock or time.time
+    app.state.ingest_principals = dict(
+        ingest_principals
+        if ingest_principals is not None
+        else _parse_ingest_tokens(os.environ.get(_INGEST_TOKENS_ENV, ""))
+    )
+    app.state.trusted_cert_header = trusted_cert_header
+    app.state.cert_principals = dict(cert_principals or {})
+    app.state.allow_unauthenticated_ingest = (
+        allow_unauthenticated_ingest
+        if allow_unauthenticated_ingest is not None
+        else _env_flag(_DEV_UNAUTHENTICATED_ENV)
+    )
 
     @app.get("/api/meta")
     async def meta(request: Request) -> dict[str, Any]:
@@ -445,6 +1313,13 @@ def create_app(
                 request.app.state, "pattern_families", DEFAULT_PATTERN_FAMILIES
             ),
         }
+
+    @app.get("/api/kri")
+    async def kri(request: Request) -> dict[str, Any]:
+        """Key risk indicators the engine measures itself (SC8: session age)."""
+        sessions: SessionTracker = request.app.state.sessions
+        with received_at(float(request.app.state.clock())):
+            return {"sessions": sessions.kri()}
 
     @app.get("/api/fleet/summary")
     async def fleet_summary(request: Request) -> dict[str, Any]:
@@ -524,131 +1399,33 @@ def create_app(
         """
         export = await request.json()
         observations = observations_from_otlp(export)
-        if getattr(request.app.state, "mode", "") == "dataflow":
-            # Run-scoped read-taint propagation, so a bare egress of a data class
-            # the run read earlier is caught over the wire exactly as in the
-            # direct governance path - the laundering shape per-span labels miss.
-            observations = propagate_read_taint(observations)
-        runtime = _get_runtime(request)
+        limit = request.app.state.state_limits.spans_per_export
+        if len(observations) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{len(observations)} spans in one export exceeds the limit of {limit}",
+            )
+        # Read-taint propagation, so a bare egress of a data class the principal
+        # read earlier is caught over the wire exactly as in the direct governance
+        # path - the laundering shape per-span labels miss. The state lives on the
+        # app (PrincipalTaintStore), keyed on the authenticated principal over a
+        # time window, so the verdict depends neither on how the exporter split
+        # the spans into batches nor on the (actor-written) trace ids they carry.
         hub: WebSocketHub = request.app.state.hub
-        envelopes: dict[str, TaskEnvelope] = request.app.state.envelopes
+        # identity from the platform (credential), never from the span's claim
+        principal = _authenticated_principal(request)
         counts: dict[str, int] = {}
         results: list[dict[str, Any]] = []
-        for obs in observations:
-            # bind the agent's registered envelope, if the operator declared
-            # one - this is what lets breakout patterns judge real traffic.
-            env = envelopes.get(str(obs.payload.get("agent", "")))
-            forced: Decision | None = None
-            forced_rationale: str | None = None
-            floor: Decision | None = None
-            floor_rationale: str | None = None
-            # a span that declares the governance contract but is missing a field
-            # the engine judges cannot be trusted. It FLOORS the verdict at GATE
-            # (route to a human, never a silent ALLOW) without capping it: the
-            # content is still judged against the envelope, so dropping a required
-            # field (e.g. the egress destination) can never be gentler than
-            # declaring an out-of-scope one.
-            if obs.payload.get(CONTRACT_ATTR):
-                violation = validate_contract_span(obs.payload)
-                if violation is not None:
-                    floor = Decision.GATE
-                    floor_rationale = f"telemetry_contract_violation: {violation}"
-            if env is not None:
-                extra = {**obs.extra, "task_envelope": env}
-                # Stamp the child's declared envelope on a delegate span so the governor can
-                # check the child's real authority against the parent, not only the
-                # self-reported delegated_grant claim (R8 / F6).
-                if obs.payload.get("action") == "delegate":
-                    child_env = envelopes.get(str(obs.payload.get("child_agent", "")))
-                    if child_env is not None:
-                        extra["child_envelope"] = child_env
-                obs = replace(obs, extra=extra)
-            elif request.app.state.unbound_agent_decision is not None:
-                # binding gate: a trace we cannot bind to a registered envelope
-                # gets a first-class decision, not a silent ALLOW.
-                forced = request.app.state.unbound_agent_decision
-                agent_name = str(obs.payload.get("agent", "")) or "(unnamed)"
-                forced_rationale = (
-                    f"no registered envelope for agent {agent_name!r} - unbound identity"
-                )
-            flow_type = obs.extra.get("flow_type", "otel-traces")
-            if not isinstance(flow_type, str):
-                flow_type = "otel-traces"
-            # per-span isolation: real exporters retry whole batches, so one
-            # duplicate or malformed span must not poison the rest.
-            try:
-                result = await runtime.process(
-                    obs,
-                    flow_type=flow_type,
-                    forced_decision=forced,
-                    forced_rationale=forced_rationale,
-                    decision_floor=floor,
-                    floor_rationale=floor_rationale,
-                )
-            except Exception as exc:
-                # Never silently drop a span: a pipeline error is recorded as
-                # first-class evidence and routed to a human at CRITICAL, so an
-                # ingest/governance failure is governed, not just counted. The
-                # recording is itself guarded - a failure to record must not
-                # poison the rest of the batch.
-                err_detail: dict[str, Any] = {
-                    "trace_id": obs.trace_id,
-                    "decision": "ERROR",
-                    "error": str(exc),
-                }
-                try:
-                    err_sha = await runtime.evidence.write(
-                        EvidenceRecord(
-                            sha256="",
-                            trace_id=obs.trace_id,
-                            tier=EvidenceTier.DECISION_GRADE,
-                            payload={
-                                "ingest_error": str(exc),
-                                "agent": obs.payload.get("agent"),
-                            },
-                            timestamp=obs.timestamp,
-                        )
-                    )
-                    err_count = counts.get("ERROR", 0) + 1
-                    await runtime.hitl.enqueue(
-                        Intervention(
-                            intervention_id=f"{obs.trace_id}-ingest-error-{err_count}",
-                            flow_id=obs.trace_id,
-                            intervention_type=InterventionType.ESCALATION,
-                            priority=Priority.CRITICAL,
-                            payload={
-                                "decision": "ERROR",
-                                "rationale": (
-                                    f"ingest/pipeline error - span routed to a "
-                                    f"human, not dropped: {exc}"
-                                ),
-                                "evidence_sha256": err_sha,
-                                "agent": obs.payload.get("agent"),
-                            },
-                            created_at=obs.timestamp,
-                            sla_deadline=obs.timestamp + SLA_SECONDS[Priority.CRITICAL],
-                            assigned_to="risk-officer-oncall",
-                        )
-                    )
-                    err_detail["evidence_sha256"] = err_sha
-                    err_detail["intervention_id"] = f"{obs.trace_id}-ingest-error-{err_count}"
-                except Exception:
-                    # recording is best-effort: a failure to record must not
-                    # poison the rest of the batch.
-                    pass
-                counts["ERROR"] = counts.get("ERROR", 0) + 1
-                results.append(err_detail)
-                continue
-            counts[result.decision.name] = counts.get(result.decision.name, 0) + 1
-            results.append(
-                {
-                    "trace_id": result.trace_id,
-                    "decision": result.decision.name,
-                    "patterns": [m.pattern_name for m in result.pattern_matches],
-                    "envelope_bound": env is not None,
-                }
-            )
-            await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
+        received = float(request.app.state.clock())
+        with received_at(received):
+            for obs in observations:
+                entry, result = await judge_span(request.app.state, obs, principal, received)
+                kind = "DUPLICATE" if entry.get("duplicate") else str(entry["decision"])
+                counts[kind] = counts.get(kind, 0) + 1
+                results.append(entry)
+                if result is not None and hub.client_count:
+                    # a transport, not the record: built only for a listener
+                    await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
         return {"spans_ingested": len(observations), "decisions": counts, "results": results}
 
     @app.post("/v1/envelopes")
@@ -666,9 +1443,10 @@ def create_app(
         agent = str(doc.get("agent", "")).strip()
         if not agent:
             raise HTTPException(status_code=422, detail="'agent' is required")
-        env = envelope_from_dict(doc)
-        request.app.state.envelopes[agent] = env
-        return {"agent": agent, "envelope": envelope_to_dict(env)}
+        received = float(request.app.state.clock())
+        with received_at(received):
+            _, env, digest = await register_envelope_doc(request.app.state, doc, received)
+        return {"agent": agent, "envelope": envelope_to_dict(env), "envelope_sha256": digest}
 
     @app.get("/v1/envelopes")
     async def list_envelopes(request: Request) -> dict[str, Any]:

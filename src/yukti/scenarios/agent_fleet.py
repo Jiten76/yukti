@@ -33,6 +33,7 @@ from typing import Any
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -75,17 +76,17 @@ def _is_effectful(doc: dict[str, Any], effectful: frozenset[str]) -> bool:
     ``capability``.)
 
     Matching is case-insensitive on every field and on the configured set: the
-    effectful operations are a fixed vocabulary, so casing (``Wire_Transfer``,
-    ``SWIFT_PAYMENT``) must not change whether an action counts as a payment and
-    silently downgrade it from CRITICAL/DENY to a GATE. (``host_of`` already
-    lowercases the target host; the tool and capability fields are lowered here to
-    match.)
+    effectful operations are a fixed vocabulary, so casing, padding or Unicode
+    whitespace (``Wire_Transfer``, ``wire_transfer ``, ``SWIFT_PAYMENT\u00a0``) must
+    not change whether an action counts as a payment and silently downgrade it from
+    CRITICAL/DENY to a GATE. Every field and the set go through
+    :func:`~yukti.core.identity.canonical_name` (criterion L).
     """
-    eff = {e.lower() for e in effectful}
+    eff = {canonical_name(e) for e in effectful}
     return (
-        host_of(str(doc.get("target") or "")) in eff
-        or str(doc.get("tool") or "").lower() in eff
-        or str(doc.get("capability") or "").lower() in eff
+        host_of(canonical_name(doc.get("target"))) in eff
+        or canonical_name(doc.get("tool")) in eff
+        or canonical_name(doc.get("capability")) in eff
         or bool(doc.get("effectful"))
     )
 

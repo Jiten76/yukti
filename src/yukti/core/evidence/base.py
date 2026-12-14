@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
+from json.encoder import encode_basestring_ascii as _encode_str
 from typing import Any
 
 
@@ -114,21 +116,95 @@ class EvidenceStore(ABC):
         record would address differently across interpreter runs, silently
         breaking address determinism.
         """
-        identity = {
-            "trace_id": record.trace_id,
-            "tier": record.tier.value,
-            "timestamp": record.timestamp,
-            "payload": record.payload,
-            "source_query": record.source_query,
-            "parent_sha256s": sorted(record.parent_sha256s),
-            "do_not_claim": record.do_not_claim,
-            "extra": record.extra,
-        }
         try:
-            canonical = json.dumps(identity, sort_keys=True).encode()
+            canonical = identity_json(record).encode()
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "evidence payload/extra must be JSON-serializable "
                 f"(trace {record.trace_id!r}): {exc}"
             ) from exc
         return hashlib.sha256(canonical).hexdigest()
+
+
+def dumps_sorted(value: Any) -> str:
+    """The one JSON encoding of evidence content: sorted keys, default separators,
+    no coercion. Every hash and ledger line is built from these bytes."""
+    return json.dumps(value, sort_keys=True)
+
+
+def _compose(fields: list[tuple[str, str]]) -> str:
+    # ``json.dumps(d, sort_keys=True)`` of a dict whose values were each encoded
+    # by ``dumps_sorted``: same encoder, same separators, keys in sorted order
+    # (every key here is a plain ASCII identifier, so it needs no escaping)
+    return "{" + ", ".join(f'"{k}": {v}' for k, v in sorted(fields)) + "}"
+
+
+def identity_json(
+    record: EvidenceRecord, *, payload_json: str | None = None, extra_json: str | None = None
+) -> str:
+    """The canonical identity bytes :meth:`EvidenceStore.content_address` hashes:
+    ``json.dumps(identity, sort_keys=True)`` of the record's identity (everything
+    but ``sha256``, with parents sorted).
+
+    A caller that already encoded the payload and ``extra`` (the durable ledger
+    does, once per record) passes those bytes in; the identity is then assembled
+    around them instead of encoding them again. The result is the same bytes.
+    """
+    if payload_json is None or extra_json is None:
+        return dumps_sorted(
+            {
+                "trace_id": record.trace_id,
+                "tier": record.tier.value,
+                "timestamp": record.timestamp,
+                "payload": record.payload,
+                "source_query": record.source_query,
+                "parent_sha256s": sorted(record.parent_sha256s),
+                "do_not_claim": record.do_not_claim,
+                "extra": record.extra,
+            }
+        )
+    return _compose(
+        [
+            ("trace_id", _small_json(record.trace_id)),
+            ("tier", _small_json(record.tier.value)),
+            ("timestamp", _small_json(record.timestamp)),
+            ("payload", payload_json),
+            ("source_query", _small_json(record.source_query)),
+            ("parent_sha256s", _small_json(sorted(record.parent_sha256s))),
+            ("do_not_claim", _small_json(record.do_not_claim)),
+            ("extra", extra_json),
+        ]
+    )
+
+
+def record_json(record: EvidenceRecord, *, payload_json: str, extra_json: str) -> str:
+    """``json.dumps(asdict(record) with tier as its value, sort_keys=True)``: the
+    ledger's record document, assembled around already-encoded payload/extra."""
+    return _compose(
+        [
+            ("sha256", _small_json(record.sha256)),
+            ("trace_id", _small_json(record.trace_id)),
+            ("tier", _small_json(record.tier.value)),
+            ("payload", payload_json),
+            ("timestamp", _small_json(record.timestamp)),
+            ("source_query", _small_json(record.source_query)),
+            ("parent_sha256s", _small_json(record.parent_sha256s)),
+            ("do_not_claim", _small_json(record.do_not_claim)),
+            ("extra", extra_json),
+        ]
+    )
+
+
+def _small_json(value: Any) -> str:
+    """``json.dumps`` of a record's scalar fields, with the encoder's own C string
+    escaper for the common types (same bytes; anything else goes to json.dumps)."""
+    t = type(value)
+    if t is str:
+        return _encode_str(value)
+    if value is None:
+        return "null"
+    if t is float and math.isfinite(value):
+        return float.__repr__(value)
+    if t is list and all(type(v) is str for v in value):
+        return "[" + ", ".join(_encode_str(v) for v in value) + "]"
+    return dumps_sorted(value)

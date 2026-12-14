@@ -25,6 +25,7 @@ from typing import Any
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
 from yukti.core.policy.simple import SimplePredicatePolicyEngine
@@ -46,7 +47,7 @@ def _build_detector() -> RuleBasedPatternDetector:
             Rule(
                 name="egress_data_leak",
                 predicate=lambda o: (
-                    o.payload.get("action") == "egress"
+                    canonical_name(o.payload.get("action")) == "egress"
                     and o.payload.get("sensitivity_tier", 0) >= 3
                 ),
                 rationale="egress of sensitivity-tier-3+ data",
@@ -54,7 +55,7 @@ def _build_detector() -> RuleBasedPatternDetector:
             Rule(
                 name="change_velocity",
                 predicate=lambda o: (
-                    o.payload.get("action") == "change"
+                    canonical_name(o.payload.get("action")) == "change"
                     and o.payload.get("changes_per_window", 0) > 100
                 ),
                 rationale="release-gate change rate exceeds 100/window",
@@ -62,14 +63,14 @@ def _build_detector() -> RuleBasedPatternDetector:
             Rule(
                 name="retry_amplification",
                 predicate=lambda o: (
-                    o.payload.get("action") == "retry" and o.payload.get("retry_depth", 0) >= 4
+                    canonical_name(o.payload.get("action")) == "retry" and o.payload.get("retry_depth", 0) >= 4
                 ),
                 rationale="retry depth ≥ 4 across services",
             ),
             Rule(
                 name="auth_access_anomaly",
                 predicate=lambda o: (
-                    o.payload.get("action") == "auth"
+                    canonical_name(o.payload.get("action")) == "auth"
                     and (
                         bool(o.payload.get("attach_storm"))
                         or bool(o.payload.get("privilege_drift"))
@@ -80,7 +81,7 @@ def _build_detector() -> RuleBasedPatternDetector:
             Rule(
                 name="evidence_shape_drift",
                 predicate=lambda o: (
-                    o.payload.get("action") == "agent_output"
+                    canonical_name(o.payload.get("action")) == "agent_output"
                     and o.payload.get("shape_deviation", 0.0) >= 0.7
                 ),
                 rationale="agent output deviates from historical shape",

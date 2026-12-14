@@ -17,13 +17,14 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from examples.live_agent import otel
-from examples.live_agent.agent import RunResult, envelope_grant
+from examples.live_agent.agent import AGENT, RunResult, envelope_grant
 from examples.live_agent.manifest import run_outcome
 from yukti.core.policy.base import Decision
 from yukti.serve.api import create_app
@@ -34,14 +35,26 @@ _RECORDINGS = Path(__file__).parent / "recordings"
 async def _govern_async(
     spans: list[dict[str, Any]], envelope: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    app = create_app(run_simulator=False, unbound_agent_decision=Decision.DENY)
+    # The operator issues the agent's exporter an ingest credential bound to its
+    # principal; the envelope is then selected by that authenticated identity,
+    # never by the name the spans claim.
+    token = secrets.token_urlsafe(32)
+    app = create_app(
+        run_simulator=False,
+        unbound_agent_decision=Decision.DENY,
+        ingest_principals={token: AGENT},
+    )
     # run the real lifespan so activate_mode builds the runtime, then drive the
     # genuine HTTP routes in-process - no app.state surgery.
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://live-agent") as client:
             await client.post("/v1/envelopes", json=envelope)
-            resp = await client.post("/v1/traces", json=otel.export("live-agent", spans))
+            resp = await client.post(
+                "/v1/traces",
+                json=otel.export("live-agent", spans),
+                headers={"Authorization": f"Bearer {token}"},
+            )
             resp.raise_for_status()
             return list(resp.json()["results"])
 

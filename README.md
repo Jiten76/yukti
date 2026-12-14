@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 332 tests and `mypy --strict` green on every push; five governance
+**The proof.** 686 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 332 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 686 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -115,9 +115,20 @@ data class the run was never granted to disclose (`data_egress_grant`): the
 taint-laundering path a per-process taint model misses, because the data arrived
 through the model's context; an egress that declares a clean payload the run's
 read-taint cannot confirm routes to a human instead (`provenance_unverifiable`).
-Taint propagates across spans within a run but is keyed per (run, agent); a
-sensitive read and its egress split across two agents or two runs is a named
-residual, not claimed for v1.
+On the live ingest path, taint is keyed on the **authenticated principal**
+over a time window (default **1 hour**, owner-set with
+`YUKTI_TAINT_WINDOW_SECONDS`): a class the principal read within the window
+taints its egress whatever trace id either span carries, so splitting a read
+and its egress across two runs does not loosen the verdict. A sensitive read
+and its egress split across two *principals* (A reads, B egresses) is a named
+residual: closing it needs data-identity lineage (roadmap Fix 4).
+**Session age** is tracked per authenticated principal on the server's receive
+clock: a session is the principal's continuous activity and ends after an idle
+gap (default **30 minutes**, `YUKTI_SESSION_IDLE_SECONDS`). A session older than
+the owner-set maximum (default **8 hours**, `YUKTI_SESSION_MAX_SECONDS`) is one
+evidenced `session_age_exceeded` finding per session and a KRI at `GET /api/kri`;
+it never changes a verdict (detect, not enforce). Evicting a principal from the
+bounded session state does not reset its age: a tombstone keeps the start time.
 `delegation_escalation` catches a subagent handed a grant wider than its parent's
 own envelope (grants must narrow down a delegation chain, never widen).
 `model_provenance_mismatch` catches an agent running a model whose weight digest
@@ -206,9 +217,22 @@ on the same live dashboard:
 
 ```bash
 curl -X POST http://localhost:8899/v1/traces \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
   -H "Content-Type: application/json" --data-binary @traces.json
-# → {"spans_ingested": 2, "decisions": {"ALLOW": 2}}
 ```
+
+**Identity comes from the credential, not the span.** A span's
+`gen_ai.agent.name` is a claim the emitting process writes about itself, so it
+never selects whose envelope applies. The operator issues each agent's exporter
+an ingest credential bound to a principal (`YUKTI_INGEST_TOKENS="docs-helper=<token>,..."`,
+or a client-certificate subject forwarded by a TLS-terminating proxy that strips
+any client-supplied copy of that header), and `/v1/traces` judges the span as
+that principal. A span claiming a different agent is floored at `GATE`
+(`identity_mismatch`), with both names kept on the record. A request with no
+registered credential binds no envelope and is never a silent `ALLOW`.
+`YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1` restores binding by the claimed name for
+local demos only; it is off by default, and with it on any process can claim any
+agent's envelope.
 
 The converter is dependency-free (it parses the OTLP JSON mapping directly) and
 lives at [`yukti.integrations.opentelemetry`](src/yukti/integrations/opentelemetry/__init__.py).
@@ -223,12 +247,15 @@ curl -X POST http://localhost:8899/v1/envelopes -H "Content-Type: application/js
        "target_allowlist": ["ledger_read"], "egress_allowlist": ["internal.corp"]}'
 ```
 
-From then on, every span that agent emits is judged against its envelope. The
+From then on, every span that agent's credential sends is judged against its envelope. The
 same span that passed ungoverned (`ALLOW`, nothing to judge against) now
 comes back `DENY · unsanctioned_egress` when the agent uploads ledger extracts
 to a paste site. All grants are positive: what you don't name isn't
-sanctioned. Batches are retry-safe: a duplicate or malformed span errors
-individually and never poisons the rest of the export.
+sanctioned. Batches are retry-safe: a resent span returns its original verdict
+marked `duplicate` (no second ledger record or work item), a reused span id with
+different content is still judged in full and floored at GATE, marked
+`span_id_conflict` (a reuse never softens a DENY), and a malformed span errors
+individually without poisoning the rest of the export.
 
 ## Escalate to a human
 
@@ -296,6 +323,35 @@ The signing and publishing step (`scripts/anchor-tip.sh`) is a deliberate
 operator action; a governed run never anchors itself. Format and trust root:
 [`docs/anchor-format.md`](docs/anchor-format.md).
 
+## Replay: every decision reproduces
+
+Each decision record on the ledger names what it was judged on: the SHA-256 of
+the input exactly as judged (`input_sha256`, the already-redacted span with its
+authenticated principal), the envelope digest, the engine version, the ruleset
+digest, the governance mode, and the server receive time that every
+time-dependent store (taint window, retry window, session age) used. The engine
+judges the redacted payload, so no verdict rests on bytes the ledger does not
+hold. Envelope registrations carry the canonical envelope, and every mode switch
+is recorded with the state limits it runs under. So a ledger can be re-judged:
+
+```bash
+yukti replay /var/lib/yukti/evidence.chain
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.3.0
+yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
+```
+
+Replay rebuilds engine state by re-feeding the recorded inputs in ledger order on
+the recorded clock (taint, exporter retries, span-id conflicts, envelope
+re-registration and mode switches included) through the same ingest code the
+server runs, and compares each verdict and its rule and pattern ids. It exits
+`0` when every decision reproduces, `1` when any differs (each is printed), and
+`2` when the ledger cannot be replayed faithfully: a stored input or envelope no
+longer matches its digest, a decision names an envelope the ledger never
+registered, or the ledger was written by a different engine version or ruleset
+(it never compares across versions). A ledger written before 0.3.0 carries no
+inputs and is reported unreplayable with that reason; the shipped live-agent
+pack is one. Chain integrity is the separate check above.
+
 ## How the engine works
 
 `core/` is a small, dependency-light framework of composable ABCs, each with a
@@ -322,7 +378,7 @@ the Integration plugin contract.
 
 ## Verified engineering evidence
 
-- **332 tests (331 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **686 tests (685 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.
@@ -352,8 +408,8 @@ Python 3.11 and 3.13 from a clean install) enforces that on every push:
 | Live dashboard | FastAPI + WebSocket, consequence-ranked fleet view, drill-down |
 | Governance domains | `agent-breakout` · `sre-reliability` · `data-leak-prevention` · `risk-engineering` · `cyber-governance`: five domains, each with demo + tests |
 | Integrations | `opentelemetry` (OTLP JSON ingest, GenAI semconv, `POST /v1/traces`) · `slack` (GATE/DENY escalation via incoming webhook) · `webhook` (outbound reference) |
-| Durable evidence | `ChainFileEvidenceStore`: append-only hash-chained ledger, restart-safe, `yukti verify-evidence` |
-| CLI | `yukti version · doctor · demo · serve --mode breakout` |
+| Durable evidence | `ChainFileEvidenceStore`: append-only hash-chained ledger, restart-safe, bounded in-memory index (`max_index`), `yukti verify-evidence`, `yukti replay` |
+| CLI | `yukti version · doctor · demo · serve --mode breakout · verify-evidence · verify-anchor · replay` |
 
 Two boundaries, named explicitly: **enforcement** (the actual kill) is out of
 scope by design (Yukti decides and evidences, a gateway enforces); and the

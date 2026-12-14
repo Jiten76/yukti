@@ -4,6 +4,277 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+Credibility-audit release. Engine behaviour changes: verdicts can change, and no
+verdict loosens. One breaking change for exporters: `/v1/traces` now binds the
+envelope from the authenticated principal, so an exporter that sends spans
+without a registered credential gets the binding-gate decision (GATE) instead of
+its claimed agent's envelope. Configure `YUKTI_INGEST_TOKENS`, or set
+`YUKTI_ALLOW_UNAUTHENTICATED_INGEST` for local demos only. Reusing a span id no
+longer hides a later span's verdict, data taint follows the authenticated
+principal across trace ids within a configurable window, and vocabulary names
+are compared in one canonical form. Every decision on a ledger can now be
+re-judged with `yukti replay`, and session age is tracked with an owner-set
+maximum.
+
+### Security
+
+- Ingest identity comes from the platform, not the span (review criterion:
+  identity from actor payload). `/v1/traces` binds the envelope registered for
+  the authenticated principal (an operator-registered bearer token, or a
+  client-certificate subject forwarded by a trusted proxy), never for the
+  span's self-claimed `gen_ai.agent.name` / `service.name`. A claim that differs
+  from the authenticated principal is floored at GATE (`identity_mismatch`),
+  and both `claimed_agent` and `authenticated_principal` are stamped into the
+  evidenced payload and the ingest receipt. A request with no registered
+  credential binds no envelope and gets the binding-gate decision (GATE when
+  none is configured). `YUKTI_ALLOW_UNAUTHENTICATED_INGEST` restores the old
+  claim-based binding for local demos; it is off by default. Breaking for
+  unauthenticated exporters: configure `YUKTI_INGEST_TOKENS`.
+- Redaction coverage widened (review criteria R4/I4). New value shapes: OpenAI
+  project, service-account and admin keys, OpenRouter, Groq, xAI and Fireworks
+  keys, Stripe secret and restricted keys, Google API keys and OAuth tokens,
+  Slack config and app tokens, Hugging Face, GitLab and npm tokens, labelled AWS
+  secret access keys, and `password=`-style free text. Key names are normalized
+  (camelCase, kebab-case and snake_case are one name), `{name, value}` header
+  pairs redact the sibling value, and JSON nested inside string values (including
+  a document serialized twice) is walked up to three levels deep. Provider-key
+  minimum lengths sit below the issued lengths, so a truncated key is still caught. Known limit, now stated in the module: a bare,
+  unlabelled 40-character AWS secret in free text is not recognisable by shape.
+
+- Redaction no longer changes a verdict (review criteria R5/I3). `Bearer` and
+  `Basic` are redacted only after an `Authorization:` label or when the value is
+  credential-shaped (a Basic value must be base64 of `user:password`), so a
+  target such as `basic healthcheck-service` survives. The decision fields
+  (`action`, `target`, `host`, `destination`) are never redacted by key name;
+  only URL credentials and secret query parameters, which sit after the host,
+  are replaced in them. Sensitive key names match on the last dotted segment
+  only (`secret.scanner.enabled` is a setting), and booleans and numbers are
+  never redacted by key name.
+
+- Separation of duties now checks the authenticated requester (review criteria
+  R9/Y4). The requester comes from the platform-stamped principal (the ingest
+  credential), never from the actor's `agent` claim; the claim stands in only
+  when ingest runs in its development mode. Principal names are normalized
+  (casefold, strip) on both sides of every comparison: self-approval, service
+  identities, envelope registration and lookup, and the identity-mismatch check,
+  so a re-cased or padded name is the same principal. A new rule,
+  `requester_unresolvable`, GATEs an approval-gated action whose requester cannot
+  be resolved, where an empty or missing requester previously passed.
+
+- A verdict no longer depends on how the exporter batched the spans, nor on the
+  trace ids they carry (review criteria SC3, I2, and the bounded-taint-window
+  half of SC8; the session-age half is below). Read taint on the live
+  ingest path is kept across requests in a bounded `PrincipalTaintStore` keyed
+  on the authenticated principal over a time window (default one hour, owner-set
+  with `YUKTI_TAINT_WINDOW_SECONDS` or `StateLimits.taint_window`, measured on
+  the server's receive clock), reset with the domain on a mode switch. The OTLP
+  trace id is actor-written, so it is kept only as metadata
+  (`carried_from_runs`): a PII read under one trace id now taints an egress under
+  another, which an earlier (run, principal) key let through as ALLOW. Bounds:
+  reads older than the window expire; at most 4,096 principals are held (LRU);
+  an evicted principal is tombstoned for one window, and its egress in that time
+  is floored at GATE (`provenance_unverifiable`) rather than cleared. Stated
+  limits: taint does not cross principals (A reads, B egresses stays ALLOW;
+  needs data-identity lineage, roadmap Fix 4), and a read arriving after an
+  egress was judged taints later egresses but does not re-open that verdict.
+
+- Exporter retries are idempotent (review criterion SC4). A resent span with the
+  same content returns its original verdict marked `duplicate`, with no second
+  ledger record, broadcast or work item; the receipt counts it under
+  `DUPLICATE`. The same span id with different content is evidenced as a
+  `span_id_conflict` record (parented to the original decision) and the new
+  payload is still judged in full under its own derived id, floored at GATE: a
+  conflict only adds to judgment, so sending something benign under a span id
+  first can never turn a later DENY into a GATE (criteria I2, SC4). The seen-span record is bounded (100,000 ids, one-hour
+  TTL) and keeps only a payload digest, in memory. A failure to record an ingest
+  error is now logged instead of passed over, and its work item id is derived
+  from the error's evidence address.
+
+- The served engine's memory is bounded in a long session (review criteria SC2,
+  SC9). New `StateLimits` (passed to `create_app`) caps every per-span
+  structure: the in-memory evidence window (a durable ledger file is never
+  capped), finished flows (active flows are never evicted), seen span ids,
+  principal read taint, and resolved work items. Pending work items are never evicted;
+  instead, repeats for the same principal, decision and patterns coalesce into
+  one item with a count, and past a per-principal cap further items fold into a
+  single CRITICAL `queue_saturated` item. An export with more spans than the
+  limit is refused with 413. Supporting evidence, not the scoreboard figure
+  (the criteria runner's SC2, which measures peak process memory, stays the
+  measure and still reads FAIL): tracemalloc net live memory per ingested span
+  in a long session falls from about 3,450 bytes to about 0.4 bytes. Coalescing
+  is off by default for library users of `InMemoryHITLBackend`.
+
+- The durable ledger's memory is bounded too (review criterion SC2, item C2).
+  `ChainFileEvidenceStore(max_index=...)` keeps only a recent window of records
+  in memory (serve sets it from `StateLimits.evidence_window`); the ledger file
+  still holds every record and is never capped. `read` falls back to the file
+  for an older record. Duplicate detection, which used the full in-memory index
+  to avoid appending a record twice, stays exact: a fixed-size bloom filter
+  (2 MiB by default) over every address answers "certainly new" in memory, and
+  a "maybe" triggers an exact file scan, so a record is never appended twice and
+  never skipped (a false positive costs a scan, not a wrong answer).
+  `list_by_trace`, `iter_all` and `lineage` see the window; full history is read
+  from the file. Supporting evidence (labelled as such): tracemalloc net
+  retained memory is about 18 bytes per record after the window fills, down
+  from the whole record.
+
+- Every decision records the policy it was judged under (the recording half of
+  review criterion SC5, roadmap K; replay is below). `Runtime.process` takes a `policy_context`, stamped on the decision
+  record; the served path supplies the envelope agent, `envelope_sha256` (new
+  `envelope_digest()`: SHA-256 of the canonical envelope) and a governance bundle
+  (mode, Yukti version, `ruleset_sha256` over the armed rules and policies). It
+  is carried on policy decisions, ERROR and `span_id_conflict` records, and on
+  `DUPLICATE` receipts (which write no record by design). `POST /v1/envelopes`
+  now writes an `envelope_registered` evidence record and returns the digest, so
+  a re-registered envelope is visible as a new version on later decisions.
+
+- The shipped live-agent pack verifies as cloned (review criteria R13/E1).
+  `examples/live_agent/recordings/TIP_ANCHOR.json` is a byte-identical copy of
+  the owner's anchor already signed and published at
+  `evidence-anchors/anchors/live-agent-run-2026-12-02.json` (tip `01be28f0`); no
+  new signature was made. `yukti verify-anchor` now falls back to a pack's single
+  `*ledger.jsonl` when the default `ledger.jsonl` is absent (zero or several
+  candidates fail closed with exit 1, never a guess), so
+  `yukti verify-anchor examples/live_agent/recordings --allowed-signers ...`
+  exits 0. A test verifies the in-repo pack against the trust root pinned by
+  fingerprint and proves a re-stitched copy fails.
+
+- Releases are cut on public main (review criteria R3/I5). The v0.2.8 and
+  v0.2.9 tags were made on snapshot commits that a later parentless force push
+  left unreachable from main. `scripts/make-public-snapshot.sh` now takes
+  `PUBLIC_URL`: the snapshot commit is made on top of public main, so the push
+  is a fast-forward and earlier tags stay ancestors; without it the script warns
+  that a force push orphans every existing tag. New `scripts/tag-release.sh`
+  refuses to prepare a tag for a commit that is not on `origin/main`, for a tag
+  that already exists, or when `pyproject.toml` disagrees with the version; it
+  prints the signing command for the owner and signs nothing. Existing tags are
+  untouched.
+
+- One canonical form for vocabulary names (criterion L, from
+  yukti-validation's engine-check). Two fail-opens came from exact matching: a
+  padded `delegate ` skipped the delegation check (spec GATE, engine ALLOW), and
+  an ungranted `wire_transfer ` fell from DENY to GATE because the effectful
+  check lowercased but never stripped. New `yukti.core.identity.canonical_name`
+  (NFKC, invisible format characters removed, Unicode whitespace stripped,
+  casefolded) is applied to the action once where an OTLP span becomes an
+  observation (the raw spelling stays on record as `action_raw`), and every
+  action, effectful-tool and effectful-capability vocabulary check reads through
+  it, including delegation, egress, destructive-verb, data-leak, cyber and
+  serve pattern checks. Principals use the same function. Tool and capability
+  values are not rewritten: they are still matched against grants exactly, so a
+  padded non-effectful name fails safe toward escalation (spec R5).
+
+- Operator-written host allowlist entries are not widened by normalization
+  (regression in the item above, caught by yukti-validation before release).
+  Routing host-allowlist matching through the vocabulary canonicalizer made an
+  `egress_allowlist` or `durable_write_scope` entry such as `corp.example\n` or
+  `corp.example\t` match host `corp.example`. Host entries now have their own
+  normalizer: an entry holding any control character (Cc) or invisible format
+  character (Cf) matches nothing; only surrounding plain spaces are trimmed;
+  it is lowercased and one trailing dot (FQDN form) is dropped. The public-suffix
+  subdomain rule is unchanged. The delegation subset check now reads a delegated
+  host grant the same way the runtime does, so a padded `evil.example ` handed to
+  a child (previously skipped as unparseable while the runtime would honour it)
+  is reported as a widening.
+
+- Replay: every decision on a ledger reproduces (review criterion SC5). Each
+  decision, span-conflict, ingest-error and session-finding record now names its
+  input in `policy_context`: `input_sha256` (SHA-256 of the canonical input as
+  judged: the already-redacted span, the authenticated principal, the binding
+  configuration) and `input_evidence_sha256`, beside the envelope digest, the
+  governance bundle (mode, engine version, ruleset digest) and `received_at`, the
+  server receive time. New ledger records: `ingest_input` (one per judged span or
+  simulated observation; an idempotent resend still writes nothing),
+  `governance_activated` (a domain went live with empty state, with its state
+  limits; written just before the domain's first recorded event, so an idle
+  server's ledger stays empty), and `envelope_registered` now carries
+  `received_at`. New `yukti replay <ledger-or-pack> [--decision ID]` rebuilds
+  engine state by re-feeding the recorded inputs in ledger order through the
+  same ingest code (`yukti.serve.api.judge_span`) on the recorded clock, and
+  compares verdicts, matched policies and pattern ids. Exit 0 all reproduce, 1
+  any differ (each printed), 2 unreplayable with the reason (an input or envelope
+  that no longer matches its digest, an envelope digest never registered, another
+  engine version or ruleset, or a ledger with no recorded inputs). Chain
+  integrity stays with `verify-evidence` and `verify-anchor`. Defects fixed so
+  that nothing a verdict depends on is unrecorded: the engine now judges the
+  redacted payload (the bytes the ledger stores) instead of the pre-redaction
+  span; flow retention, the retry window and the taint window read one recorded
+  receive clock (`yukti.core.clock`) instead of separate wall and monotonic
+  clocks; and the retry window no longer reorders on lookup (a resend, which is
+  not recorded, must not change what is evicted next). The built-in demo stream
+  is recorded the same way; typed governance objects in its `extra` go through
+  an allowlisted codec (`yukti.serve.record`) that never imports a name read
+  from the ledger. Tests: `tests/test_replay.py` (a generated run of more than
+  1,000 spans with cross-trace taint, retries, span-id conflicts, envelope
+  re-registration, a mode switch, tombstoned principals, coalesced GATEs,
+  unauthenticated ingest and session findings reproduces 100%; one payload byte,
+  one envelope byte, another ruleset or another version exits 2; a tampered
+  verdict exits 1; every demo stream replays). The shipped live-agent pack
+  predates this recording and is reported unreplayable (exit 2), not replayed.
+
+- Session age (the session half of review criterion SC8). A session is an
+  authenticated principal's continuous activity on the receive clock; it ends
+  after an owner-set idle gap (`YUKTI_SESSION_IDLE_SECONDS`, default 30
+  minutes). A session older than the owner-set maximum
+  (`YUKTI_SESSION_MAX_SECONDS`, default 8 hours; `StateLimits.session_max=None`
+  tracks without the finding) writes one evidenced `session_age_exceeded`
+  finding per session and increments a KRI served at `GET /api/kri`. Verdicts
+  are not changed (detect, not enforce). State is bounded like the taint store
+  (4,096 live sessions, least recently active evicted to a tombstone that keeps
+  the start time, so eviction cannot reset age; a tombstone is dropped after the
+  idle gap, or past 100,000 tombstones oldest first, the stated limit). Replay
+  reproduces the finding. Tests: `tests/test_session_age.py`.
+
+### What 0.3.0 does not do yet
+
+- Taint does not cross principals: a read by one principal and an egress by
+  another stays ALLOW on the live path (needs data-identity lineage, roadmap
+  Fix 4).
+- Workload identity is a registered bearer token or a client-certificate
+  subject forwarded by a trusted proxy. Platform-attested workload identity
+  (for example SPIFFE or cloud instance identity) is not built.
+- Regional evidence chains (review criterion SC7) are not built: one ledger per
+  server.
+- The peak-memory target of review criterion SC2 is not met: retained memory
+  per event in one long session is bounded but above the 0.05 KB target.
+- Replay covers ledgers written by 0.3.0 and later only; earlier ledgers carry no
+  recorded inputs.
+
+### Performance
+
+- One redaction pass per span (SC1). The broadcast reuses the payload exactly as
+  the evidence store recorded it instead of redacting the observation again,
+  key-name normalization is cached, and a single combined scan skips strings
+  that hold no secret shape; strings already found clean (field values repeat on
+  every span) are remembered in a bounded cache that never holds a string in
+  which a secret pattern matched. Authenticated ingest throughput moves from
+  about 4,400 to about 7,500 events per second on one process.
+- Recording every input for replay (SC5) cost about 40% of that throughput;
+  this release wins it back without recording less (SC1). Each span is
+  redacted exactly once, and the proof is a type, not a flag: `redact()`
+  returns an immutable `Redacted` value stamped with the keys and salt it was
+  made under, and the evidence store skips walking only a value of that type
+  made under its own settings. A hand-built or copied value carries no stamp,
+  the stamp cannot be assigned afterwards, and everything else is walked in
+  full. Redaction is now idempotent, content and reported paths alike: a
+  redaction marker is a fixed point, and a string is reported as redacted
+  exactly when its output holds a marker (unless an embedded JSON document
+  inside it already reported deeper paths), so redacting redacted content
+  reports the same paths for every family (URL query and userinfo, key name,
+  value shape, embedded and double-encoded JSON, header pairs, Bearer and
+  Basic). A recorded input therefore re-proves and re-records byte for byte on
+  replay. The durable
+  ledger encodes each record's payload once and assembles the content address,
+  the chain entry hash and the ledger line from those bytes (byte-identical to
+  before; the verifier still recomputes them independently). The live
+  broadcast is built only when a dashboard is connected, in one pass instead
+  of a deep copy plus a coercion pass. Measured back to back on one process,
+  median of five: 7,683 events per second against 7,631 for the pre-replay
+  build, with no dashboard connected. With one connected, about 4,150 against
+  5,050: the remaining difference is the input record replay needs.
+
 ## [0.2.9] - 2026-12-11
 
 House-style release. No engine behaviour or verdict changes.

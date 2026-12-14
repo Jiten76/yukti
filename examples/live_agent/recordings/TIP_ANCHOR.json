@@ -1,0 +1,7 @@
+{
+  "anchor_ref": "anchors/live-agent-run-2026-12-02.json",
+  "anchor_repo": "github.com/Jiten76/evidence-anchors",
+  "identity": "34012423+Jiten76@users.noreply.github.com",
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgNUF29W2bEnHTsqGih+EeYsGmd2\ndHI6jszZQ8BcJn/cEAAAASeXVrdGktZXZpZGVuY2UtdGlwAAAAAAAAAAZzaGE1MTIAAABT\nAAAAC3NzaC1lZDI1NTE5AAAAQOsyMo5CB+nZijMJhVlHegprXee9FRQv5XnwozPjdgD9Sm\nIhdIaz7QhEN+ONBwvebJ7qEozvHc+BE4aywWWjvQ8=\n-----END SSH SIGNATURE-----\n",
+  "tip": "01be28f05041da44d61fb4c5b670d69c446644abe76f75356a24f2a3afcc149c"
+}

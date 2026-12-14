@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.integrations.base import (
     Capability,
@@ -108,6 +109,15 @@ def span_to_observation(
             or span.get("name", "")
         ),
     }
+    # The action is a fixed vocabulary, canonicalized ONCE here (criterion L) so a
+    # padded or re-cased "delegate " cannot skip the check that "delegate" gets;
+    # the raw spelling stays on record when it differed. Tool and capability are
+    # NOT rewritten: they are judged against exact grants, where a mismatch fails
+    # safe toward escalation (spec R5); vocabulary checks canonicalize them.
+    raw_action = payload["action"]
+    payload["action"] = canonical_name(raw_action)
+    if payload["action"] != raw_action:
+        payload["action_raw"] = raw_action
     if "gen_ai.tool.name" in attrs:
         # A tool is named, not addressed - it lands in ``tool`` (judged against
         # the run's tool grant), never ``target`` (a host allowlist). Routing a
@@ -183,7 +193,7 @@ def validate_contract_span(payload: dict[str, Any]) -> str | None:
     for field in _CONTRACT_REQUIRED:
         if not payload.get(field):
             return f"missing required field {field!r}"
-    if payload.get("action") == "network_egress" and not payload.get("destination"):
+    if canonical_name(payload.get("action")) == "network_egress" and not payload.get("destination"):
         return "network_egress without a destination"
     return None
 

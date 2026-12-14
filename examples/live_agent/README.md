@@ -71,7 +71,13 @@ it. Two things make curation detectable:
    independently retained*. Because releases are published by fresh-history
    snapshot, the **private incremental repository history is the anchor of
    record**; a public tag is only as strong as the snapshot it sits on.
-2. **Replay.** `verify.py` re-governs each recording's spans through the real
+2. **The signed anchor.** The pack ships `recordings/TIP_ANCHOR.json`, a
+   byte-identical copy of the owner's SSH-signed tip anchor published at
+   [`evidence-anchors`](https://github.com/Jiten76/evidence-anchors)
+   (`anchors/live-agent-run-2026-12-02.json`). With the trusted-signer set taken
+   from that repo, not from this pack, the pack verifies as cloned:
+   `yukti verify-anchor examples/live_agent/recordings --allowed-signers <evidence-anchors>/allowed_signers`.
+3. **Replay.** `verify.py` re-governs each recording's spans through the real
    route and fails if the verdicts don't match what was recorded, so even a
    fully re-stitched ledger (hashes and tip made internally consistent) cannot
    hide a doctored decision.
