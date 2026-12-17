@@ -4,6 +4,25 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+A patch release so the released code has green CI. No engine change: every
+verdict, record and ledger byte is as in 0.4.0, except that ledgers record
+0.4.1 as the engine version.
+
+### Fixed
+
+- CI was red on 0.4.0 (and flaky on Linux since 0.3.0) because a memory test
+  measured itself, not the ledger. `test_memory_stops_growing_with_history`
+  started tracing after the in-memory window filled, so evicted records'
+  frees went uncredited and one window's worth (about 110 KB, fixed whatever
+  the history length) read as 66 to 68 bytes per record against a 64-byte
+  bar. Scaled to 100,000 further writes, the same total is 1 byte per
+  record: there is no leak. The test now starts tracing before the warm-up
+  and measures between two later points; the 64-byte bar is unchanged and
+  a new test proves the measurement still fails a store that keeps about 88
+  bytes per write.
+
 ## [0.4.0] - 2026-12-16
 
 Regional evidence (SC7) is a new capability, opt-in, with new configuration.

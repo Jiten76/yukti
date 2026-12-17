@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 738 tests and `mypy --strict` green on every push; five governance
+**The proof.** 739 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 738 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 739 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -347,7 +347,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.4.0
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.4.1
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -393,7 +393,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **738 tests (737 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **739 tests (738 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

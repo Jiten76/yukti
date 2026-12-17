@@ -85,16 +85,45 @@ def test_restart_replays_into_a_bounded_index(tmp_path: Path) -> None:
     assert asyncio.run(reopened.read(shas[7])) is not None
 
 
+def _retained_per_record(store: ChainFileEvidenceStore, further: int = 2_000) -> float:
+    """Bytes still held per record between two points after the window is full.
+
+    Tracing starts BEFORE the window fills. Started after, the records and cache
+    entries the window evicts during the measurement were allocated untraced:
+    their frees go uncredited while their replacements count, so one window's
+    worth (about 110 KB, a fixed cost whatever the history length) reads as
+    retention. That flaked this test on Linux at 66 to 68 bytes per record over
+    2,000 writes, while over 100,000 writes the same total was 1 byte per record.
+    """
+    tracemalloc.start()
+    try:
+        _write(store, [_rec(i) for i in range(1_000)])  # fill the window and caches
+        gc.collect()
+        before = tracemalloc.get_traced_memory()[0]
+        _write(store, [_rec(i) for i in range(1_000, 1_000 + further)])
+        gc.collect()
+        return (tracemalloc.get_traced_memory()[0] - before) / further
+    finally:
+        tracemalloc.stop()
+
+
 def test_memory_stops_growing_with_history(tmp_path: Path) -> None:
     """Supporting evidence for SC2 (the runner's figure stays the scoreboard):
-    net traced memory after 2,000 further writes stays flat once the window is full."""
+    net traced memory over 2,000 further writes stays flat once the window is full."""
     store = ChainFileEvidenceStore(tmp_path / "ledger.jsonl", max_index=100)
-    _write(store, [_rec(i) for i in range(1_000)])
-    gc.collect()
-    tracemalloc.start()
-    base = tracemalloc.take_snapshot()
-    _write(store, [_rec(i) for i in range(1_000, 3_000)])
-    gc.collect()
-    grown = sum(s.size_diff for s in tracemalloc.take_snapshot().compare_to(base, "filename"))
-    tracemalloc.stop()
-    assert grown / 2_000 < 64, f"{grown / 2_000:.1f} bytes per record retained"
+    per_record = _retained_per_record(store)
+    assert per_record < 64, f"{per_record:.1f} bytes per record retained"
+
+
+def test_memory_check_catches_a_per_record_leak(tmp_path: Path) -> None:
+    # the measurement above must still fail a store that keeps ~88 bytes per write
+    store = ChainFileEvidenceStore(tmp_path / "ledger.jsonl", max_index=100)
+    hoard: list[bytes] = []
+    real_write = store.write
+
+    async def leaky_write(record: EvidenceRecord) -> str:
+        hoard.append(bytes(47) + record.trace_id.encode())
+        return await real_write(record)
+
+    store.write = leaky_write  # type: ignore[method-assign]
+    assert _retained_per_record(store) >= 64
