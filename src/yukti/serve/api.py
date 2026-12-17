@@ -38,6 +38,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -58,6 +59,12 @@ from yukti.core.evidence.redaction import (
     extend_redacted,
     redact,
     reprove,
+)
+from yukti.core.evidence.regional import (
+    LEDGER_NAME,
+    RegionError,
+    check_region,
+    parse_principal_regions,
 )
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.base import SLA_SECONDS, Intervention, InterventionType, Priority
@@ -416,6 +423,84 @@ def _build_for_mode(
     return runtime, simulator, families, headline
 
 
+_PRINCIPAL_REGIONS_ENV = "YUKTI_PRINCIPAL_REGIONS"
+_DEFAULT_REGION_ENV = "YUKTI_DEFAULT_REGION"
+_EVIDENCE_DIR_ENV = "YUKTI_EVIDENCE_DIR"
+
+
+@dataclass(frozen=True)
+class RegionConfig:
+    """Regional evidence (review criterion SC7): which region each principal's
+    evidence lives in, from OPERATOR configuration, never from a span.
+
+    ``principal_regions`` maps a normalized principal to its region; anything
+    else (an unmapped principal, unauthenticated ingest, simulator traffic) is
+    the ``default`` region. ``evidence_dir`` holds one chain per region at
+    ``<evidence_dir>/<region>/ledger.jsonl``; without it each region keeps its
+    own in-memory chain.
+
+    Each region is a separate governance domain: its own runtime, chain, flow
+    tracker, work queue, taint, sessions and envelopes, so a record is only
+    ever written by its own region's store and no state crosses regions. The
+    live dashboard stream and an armed Slack integration carry the DEFAULT
+    region only (both move decision content off the region); every region's
+    decisions are on its own ledger.
+    """
+
+    principal_regions: Mapping[str, str]
+    default: str = "default"
+    evidence_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        check_region(self.default)
+        for region in self.principal_regions.values():
+            check_region(region)
+
+    @property
+    def regions(self) -> list[str]:
+        return sorted({self.default, *self.principal_regions.values()})
+
+    def region_of(self, principal: str | None) -> str:
+        if principal is None:
+            return self.default
+        return self.principal_regions.get(normalize_principal(principal), self.default)
+
+    def ledger(self, region: str) -> Path | None:
+        return self.evidence_dir / region / LEDGER_NAME if self.evidence_dir else None
+
+
+def _region_config_from_env() -> RegionConfig | None:
+    raw = os.environ.get(_PRINCIPAL_REGIONS_ENV, "")
+    evidence_dir = os.environ.get(_EVIDENCE_DIR_ENV)
+    if not raw.strip() and not evidence_dir:
+        return None
+    mapping = {normalize_principal(p): r for p, r in parse_principal_regions(raw).items()}
+    return RegionConfig(
+        principal_regions=mapping,
+        default=os.environ.get(_DEFAULT_REGION_ENV, "default"),
+        evidence_dir=Path(evidence_dir) if evidence_dir else None,
+    )
+
+
+def _regional_evidence(runtime: Runtime, config: RegionConfig, region: str) -> None:
+    """Give ``runtime`` its region's own chain (durable when a directory is set)."""
+    ledger = config.ledger(region)
+    runtime.evidence = (
+        ChainFileEvidenceStore(ledger, region=region)
+        if ledger is not None
+        else InMemoryEvidenceStore()
+    )
+
+
+def _domain_for(state: Any, principal: str | None) -> Any:
+    """The governance domain a request is judged in: its principal's region
+    (SC7), or the app's own (single-region) domain."""
+    config: RegionConfig | None = getattr(state, "region_config", None)
+    if config is None:
+        return state
+    return state.region_domains[config.region_of(principal)]
+
+
 _INGEST_TOKENS_ENV = "YUKTI_INGEST_TOKENS"
 _DEV_UNAUTHENTICATED_ENV = "YUKTI_ALLOW_UNAUTHENTICATED_INGEST"
 _TAINT_WINDOW_ENV = "YUKTI_TAINT_WINDOW_SECONDS"
@@ -669,6 +754,9 @@ async def record_activation(state: Any, limits: StateLimits, at: float) -> str:
                 "governance_bundle": state.governance_bundle,
                 "state_limits": asdict(limits),
                 "received_at": at,
+                # regional evidence (SC7): each region's chain opens with its own
+                # activation; a single-region ledger records no region, as before
+                **({"region": state.region} if getattr(state, "region", None) else {}),
             },
             timestamp=at,
         )
@@ -1187,6 +1275,7 @@ def create_app(
     allow_unauthenticated_ingest: bool | None = None,
     state_limits: StateLimits | None = None,
     clock: Callable[[], float] | None = None,
+    regions: RegionConfig | None = None,
 ) -> FastAPI:
     """Build the FastAPI app.
 
@@ -1219,9 +1308,21 @@ def create_app(
     ``clock`` is the server receive clock (default: wall clock). It is read once
     per request, recorded on the ledger, and is the only time any verdict-bearing
     state reads, so ``yukti replay`` reproduces every decision (SC5).
+
+    ``regions`` (default from ``YUKTI_PRINCIPAL_REGIONS="principal=region,..."``,
+    ``YUKTI_DEFAULT_REGION`` and ``YUKTI_EVIDENCE_DIR``) turns on regional
+    evidence (SC7): one governance domain and one chain per region, the region
+    chosen from the authenticated principal. See :class:`RegionConfig`. Without
+    it the server is single-region exactly as before.
     """
 
     limits = state_limits or StateLimits()
+    region_config = regions if regions is not None else _region_config_from_env()
+    if region_config is not None and os.environ.get("YUKTI_EVIDENCE_PATH"):
+        raise RegionError(
+            "YUKTI_EVIDENCE_PATH is one global chain; with regions set, use "
+            "YUKTI_EVIDENCE_DIR (one chain per region) instead"
+        )
     if state_limits is None:
         if window_env := os.environ.get(_TAINT_WINDOW_ENV):
             limits = replace(limits, taint_window=float(window_env))
@@ -1248,9 +1349,30 @@ def create_app(
             with suppress(asyncio.CancelledError):
                 await old_task
         runtime, simulator, families, headline = _build_for_mode(mode, fleet_config)
+        now = float(app.state.clock())
+        if region_config is not None:
+            # the app's own domain is the default region; every other region
+            # is a separate domain with its own runtime and chain (SC7)
+            _regional_evidence(runtime, region_config, region_config.default)
+            domains: dict[str, Any] = {region_config.default: app.state}
+            for region in region_config.regions:
+                if region == region_config.default:
+                    continue
+                rt = _runtime_for_mode(mode)
+                _regional_evidence(rt, region_config, region)
+                dom = SimpleNamespace(
+                    unbound_agent_decision=app.state.unbound_agent_decision,
+                    allow_unauthenticated_ingest=app.state.allow_unauthenticated_ingest,
+                    region=region,
+                )
+                install_domain(dom, mode, rt, limits)
+                mark_activated(dom, limits, now)
+                domains[region] = dom
+            app.state.region_domains = domains
+            app.state.region = region_config.default
         # runtime, bundle, envelopes, taint, seen spans, sessions: all fresh
         install_domain(app.state, mode, runtime, limits)
-        mark_activated(app.state, limits, float(app.state.clock()))
+        mark_activated(app.state, limits, now)
         app.state.simulator = simulator
         app.state.pattern_families = families
         app.state.headline_vocab = headline
@@ -1288,6 +1410,7 @@ def create_app(
     # only the domain-specific state - runtime, envelopes, simulator).
     app.state.unbound_agent_decision = unbound_agent_decision
     app.state.state_limits = limits
+    app.state.region_config = region_config
     app.state.clock = clock or time.time
     app.state.ingest_principals = dict(
         ingest_principals
@@ -1417,13 +1540,17 @@ def create_app(
         counts: dict[str, int] = {}
         results: list[dict[str, Any]] = []
         received = float(request.app.state.clock())
+        # the principal's region, from operator configuration (SC7); the whole
+        # export is judged and recorded in that region's domain only
+        domain = _domain_for(request.app.state, principal)
+        live = domain is request.app.state
         with received_at(received):
             for obs in observations:
-                entry, result = await judge_span(request.app.state, obs, principal, received)
+                entry, result = await judge_span(domain, obs, principal, received)
                 kind = "DUPLICATE" if entry.get("duplicate") else str(entry["decision"])
                 counts[kind] = counts.get(kind, 0) + 1
                 results.append(entry)
-                if result is not None and hub.client_count:
+                if result is not None and live and hub.client_count:
                     # a transport, not the record: built only for a listener
                     await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
         return {"spans_ingested": len(observations), "decisions": counts, "results": results}
@@ -1444,13 +1571,21 @@ def create_app(
         if not agent:
             raise HTTPException(status_code=422, detail="'agent' is required")
         received = float(request.app.state.clock())
+        # an envelope is recorded in the region of the principal it binds (SC7)
+        domain = _domain_for(request.app.state, agent)
         with received_at(received):
-            _, env, digest = await register_envelope_doc(request.app.state, doc, received)
-        return {"agent": agent, "envelope": envelope_to_dict(env), "envelope_sha256": digest}
+            _, env, digest = await register_envelope_doc(domain, doc, received)
+        out = {"agent": agent, "envelope": envelope_to_dict(env), "envelope_sha256": digest}
+        if request.app.state.region_config is not None:
+            out["region"] = request.app.state.region_config.region_of(agent)
+        return out
 
     @app.get("/v1/envelopes")
     async def list_envelopes(request: Request) -> dict[str, Any]:
-        envelopes = cast("dict[str, TaskEnvelope]", request.app.state.envelopes)
+        domains = getattr(request.app.state, "region_domains", None) or {"": request.app.state}
+        envelopes: dict[str, TaskEnvelope] = {}
+        for dom in domains.values():
+            envelopes.update(cast("dict[str, TaskEnvelope]", dom.envelopes))
         return {agent: envelope_to_dict(env) for agent, env in sorted(envelopes.items())}
 
     @app.websocket("/ws/stream")

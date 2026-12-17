@@ -226,10 +226,13 @@ def test_record_broadcast_and_receipt_share_one_redaction_pass(
 def test_clean_scan_cache_never_holds_a_secret() -> None:
     """The scan cache that keeps SC1 fast remembers only strings with no secret."""
     secret = SHAPES["openai_project"]
-    redact(
-        {"a": f"use {secret}", "b": secret, "c": "plain-value"},
-        redact_keys=DEFAULT_REDACT_KEYS,
-        salt="s",
-    )
+    # a clean string is admitted on its second sighting (SC2 admission filter),
+    # so the same document is redacted twice: the secret recurs too
+    for _ in range(2):
+        redact(
+            {"a": f"use {secret}", "b": secret, "c": "plain-value"},
+            redact_keys=DEFAULT_REDACT_KEYS,
+            salt="s",
+        )
     assert not any(secret in s for s in redaction_mod._clean)
     assert "plain-value" in redaction_mod._clean

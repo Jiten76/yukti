@@ -202,6 +202,38 @@ _ANY_SECRET = re.compile("|".join(_scoped(p.pattern) for p, _ in _VALUE_PATTERNS
 _CLEAN_MAX = 8192
 _clean: OrderedDict[str, None] = OrderedDict()
 
+#: Admission filter for ``_clean`` (review criterion SC2). A clean string is
+#: cached only the SECOND time it is seen. The first sighting sets two bits in
+#: this fixed bit array, allocated once, so a value that never recurs (a
+#: per-span ``trace-span`` id, a timestamp) retains no memory and does not
+#: evict the repeating values the cache exists for. This is the doorkeeper of
+#: TinyLFU. A false positive only admits a clean string early, so it costs
+#: nothing; every string not in ``_clean`` is still scanned. After
+#: ``_SEEN_RESET`` first sightings the bits are zeroed in place, so the filter
+#: never saturates. It changes which clean strings are remembered, never what
+#: any string redacts to.
+_SEEN_BITS = 1 << 20
+_SEEN_RESET = 1 << 17
+_seen_once = bytearray(_SEEN_BITS // 8)
+_seen_count = 0
+
+
+def _seen_before(s: str) -> bool:
+    """Record a sighting of ``s``; True if it was (probably) seen already."""
+    global _seen_count
+    h = hash(s)
+    a = h & (_SEEN_BITS - 1)
+    b = (h >> 20) & (_SEEN_BITS - 1)
+    hit = bool(_seen_once[a >> 3] & (1 << (a & 7))) and bool(_seen_once[b >> 3] & (1 << (b & 7)))
+    if not hit:
+        _seen_once[a >> 3] |= 1 << (a & 7)
+        _seen_once[b >> 3] |= 1 << (b & 7)
+        _seen_count += 1
+        if _seen_count >= _SEEN_RESET:
+            _seen_once[:] = bytes(len(_seen_once))
+            _seen_count = 0
+    return hit
+
 #: Lowercase hex (digests, span and trace ids, fingerprints). No secret pattern
 #: can match such a string: every pattern needs a character outside
 #: ``[0-9a-f]`` (an uppercase letter, ``_``, ``-``, ``.``, ``:``, ``=``,
@@ -221,7 +253,7 @@ def _known_clean(s: str) -> bool:
         return True
     if _ANY_SECRET.search(s):
         return False
-    if len(s) <= 256:
+    if len(s) <= 256 and _seen_before(s):
         if len(_clean) >= _CLEAN_MAX:
             # best-effort eviction; a concurrent writer may have emptied it
             with suppress(KeyError):

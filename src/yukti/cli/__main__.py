@@ -1,10 +1,14 @@
 """Yukti CLI entry point.
 
-Six commands: ``version`` (build info), ``doctor`` (environment check),
+Commands: ``version`` (build info), ``doctor`` (environment check),
 ``demo`` (run a governance scenario end to end), ``serve`` (launch the live
-dashboard), ``verify-evidence`` (walk an evidence ledger and report any
-broken record or chain link), and ``verify-anchor`` (cross-check a pack's
-recomputed tip against its out-of-band signed anchor).
+dashboard), ``verify-evidence`` (walk an evidence ledger, or every regional
+chain under an evidence root, and report any broken record or chain link),
+``verify-anchor`` (cross-check a pack's recomputed tip against its
+out-of-band signed anchor), ``replay`` (re-judge a ledger), and for regional
+evidence (criterion SC7) ``region-root`` (write the daily cross-region
+root), ``verify-region-root`` and ``anchor-due`` (report any region or daily
+root past its anchoring cadence).
 """
 
 from __future__ import annotations
@@ -94,23 +98,154 @@ def serve(
 
 
 @app.command(name="verify-evidence")
-def verify_evidence(path: str) -> None:
+def verify_evidence(
+    path: str,
+    region: str | None = typer.Option(
+        None,
+        "--region",
+        help="Verify PATH as this region's chain (default: the directory name of a "
+        "regional ledger; the all-zero genesis for a single-region ledger).",
+    ),
+) -> None:
     """Verify an evidence chain file's integrity, offline.
 
     Walks the append-only ledger and checks both properties: every record's
     content address (edit a record and its address breaks) and every line's
     entry-hash chain (delete, reorder, or rewrite any line and every
     subsequent hash breaks). Exits non-zero on any problem, naming the line.
-    """
-    from yukti.core.evidence.chain_file import verify_chain_file
 
-    count, problems = verify_chain_file(path)
+    PATH may also be a regional evidence root (``<root>/<region>/ledger.jsonl``,
+    criterion SC7): every region's chain is verified against its own region
+    genesis, so a line moved in from another region breaks the chain.
+    """
+    from pathlib import Path
+
+    from yukti.core.evidence.chain_file import tip_of, verify_chain_file
+    from yukti.core.evidence.regional import LEDGER_NAME, regional_ledgers
+
+    target = Path(path)
+    if target.is_dir() and (target / LEDGER_NAME).exists():
+        target = target / LEDGER_NAME
+    if target.is_dir():
+        ledgers = regional_ledgers(target)
+        if not ledgers:
+            typer.echo(f"FAIL  no ledger and no regional ledgers under {target}", err=True)
+            raise typer.Exit(code=1)
+        broken = 0
+        for name, ledger in ledgers.items():
+            count, problems = verify_chain_file(ledger, name)
+            for p in problems:
+                typer.echo(f"FAIL  {name}: {p}", err=True)
+            state = "BROKEN" if problems else "intact"
+            typer.echo(f"{name}: chain {state}, {count} record(s), tip {tip_of(ledger, name)[:16]}")
+            broken += bool(problems)
+        if broken:
+            typer.echo(f"{broken} of {len(ledgers)} regional chain(s) BROKEN")
+            raise typer.Exit(code=1)
+        typer.echo(f"all {len(ledgers)} regional chain(s) intact")
+        return
+    count, problems = verify_chain_file(target, region)
     if problems:
         for p in problems:
             typer.echo(f"FAIL  {p}", err=True)
         typer.echo(f"chain BROKEN: {len(problems)} problem(s) across {count} record(s)")
         raise typer.Exit(code=1)
     typer.echo(f"chain intact: {count} record(s) verified (content addresses + ledger chain)")
+
+
+def _utc_day(offset_days: int = 0) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC).date() + timedelta(days=offset_days)).isoformat()
+
+
+@app.command(name="region-root")
+def region_root(
+    root: str,
+    day: str | None = typer.Option(
+        None, "--day", help="UTC day the root closes (YYYY-MM-DD); default yesterday."
+    ),
+) -> None:
+    """Write the daily cross-region root for an evidence root (criterion SC7).
+
+    Commits to each region's recomputed chain tip (a hash) and nothing else, at
+    ``<root>/roots/<day>.json``; a root is written once. Signing it is the
+    operator's step: ``scripts/anchor-tip.sh <root>/roots/<day>.json <run-id>``.
+    """
+    from yukti.core.evidence.regional import RegionError, write_daily_root
+
+    try:
+        out = write_daily_root(root, day or _utc_day(-1))
+    except RegionError as exc:
+        typer.echo(f"FAIL  {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"wrote {out}")
+
+
+@app.command(name="verify-region-root")
+def verify_region_root(
+    root: str,
+    day: str,
+    allowed_signers: str | None = typer.Option(
+        None,
+        "--allowed-signers",
+        help="Also require the root's signed anchor, against this trusted file.",
+    ),
+) -> None:
+    """Verify a daily cross-region root: its hash re-derives from the committed
+    tips, every tip lies on that region's chain, and (with --allowed-signers) its
+    anchor signs exactly that root. Exit 1 on any problem."""
+    from pathlib import Path
+
+    from yukti.core.evidence.regional import verify_daily_root
+
+    problems = verify_daily_root(
+        root, day, allowed_signers=Path(allowed_signers) if allowed_signers else None
+    )
+    for p in problems:
+        typer.echo(f"FAIL  {p}", err=True)
+    if problems:
+        raise typer.Exit(code=1)
+    typer.echo(f"daily root {day} verified")
+
+
+@app.command(name="anchor-due")
+def anchor_due_cmd(
+    root: str,
+    cadence: float = typer.Option(
+        3600.0, "--cadence", help="Seconds a record may stay unanchored (criterion: one hour)."
+    ),
+    allowed_signers: str | None = typer.Option(
+        None, "--allowed-signers", help="Also verify each anchor against this trusted file."
+    ),
+    now: float | None = typer.Option(None, "--now", help="Evaluate at this UNIX time (default now)."),
+) -> None:
+    """Report every anchoring obligation past due (criterion SC7).
+
+    A region is due when a record older than the cadence is not covered by its
+    signed anchor; an anchor that is not on its region's chain fails; once any
+    record predates today (UTC), yesterday's cross-region root must exist and be
+    anchored. Exit 0 nothing due; 1 something due or failed. Meant for a
+    scheduler or monitor: the signing itself stays the operator's.
+    """
+    import time
+    from pathlib import Path
+
+    from yukti.core.evidence.regional import anchor_due
+
+    report = anchor_due(
+        root,
+        now=now if now is not None else time.time(),
+        cadence=cadence,
+        allowed_signers=Path(allowed_signers) if allowed_signers else None,
+    )
+    for region, state in sorted(report.regions.items()):
+        typer.echo(f"{region}: {state}")
+    for d in report.due:
+        typer.echo(f"DUE   {d}", err=True)
+    if not report.ok:
+        raise typer.Exit(code=1)
+    typer.echo("nothing due")
 
 
 @app.command(name="verify-anchor")

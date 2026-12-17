@@ -31,10 +31,26 @@
 #   an ancestor of main. Tag a release only after that push, with
 #   scripts/tag-release.sh, which refuses a commit that is not on origin/main.
 #
+#   Joining releases an earlier force push orphaned: when a public release tag
+#   (vX.Y.Z) is NOT an ancestor of public main, the snapshot commit is made a
+#   merge whose first parent is public main and whose other parents are those
+#   orphaned release commits. Its tree is exactly the snapshot tree (the merge
+#   adds ancestry, not content), main still only moves forward, no tag is moved
+#   or re-signed and no history is rewritten, and every released tag becomes
+#   reachable from main again. The orphaned commits are earlier PUBLIC
+#   snapshots, so no private history enters. JOIN_ORPHANED_RELEASES=0 skips it.
+#
 # Denylist (first source found wins):
 #   1) $PUBLISH_DENYLIST  - whitespace-separated terms
 #   2) .publish-denylist  - repo-root file, one term per line, '#' comments ok
 #                           (gitignored on purpose so terms never enter the repo)
+#
+# Release message (first source found wins):
+#   1) $PUBLISH_MESSAGE   - the commit message text
+#   2) .publish-message   - repo-root file holding the message (gitignored)
+#   3) a neutral generic message naming the repo being published
+# The message must describe THIS repo; it is never hardcoded. A hardcoded
+# message here once mislabelled snapshots of other repos.
 #
 set -euo pipefail
 
@@ -117,12 +133,68 @@ fi
 # only) - without it, the exported .gitignore silently re-drops force-tracked
 # files.
 git -C "$OUT_DIR" add -Af
-git -C "$OUT_DIR" -c user.name="$NAME" -c user.email="$EMAIL" commit -q -m "Public release: Yukti
 
-Open-source agent-fleet governance: patterns, flows, decisions. Clean-history
-snapshot of the reviewed tree, including the Stage-3b live-agent harness
-(examples/live_agent/) and a captured, offline-verifiable governed run. Full
-development history is retained in the private source repo."
+# ── release message: from the repo being published, never hardcoded ───────
+# Source order: $PUBLISH_MESSAGE, then a repo-root .publish-message file, then
+# a neutral generic message naming the repo. The message must describe THIS
+# repo; a hardcoded message once mislabelled snapshots of other repos.
+if [[ -n "${PUBLISH_MESSAGE:-}" ]]; then
+  COMMIT_MSG="$PUBLISH_MESSAGE"
+  say "release message: from \$PUBLISH_MESSAGE"
+elif [[ -f "$REPO_ROOT/.publish-message" ]]; then
+  COMMIT_MSG="$(cat "$REPO_ROOT/.publish-message")"
+  say "release message: from .publish-message"
+else
+  rn="$(basename "$REPO_ROOT")"
+  COMMIT_MSG="Public release: $(tr '[:lower:]' '[:upper:]' <<< "${rn:0:1}")${rn:1}
+
+Clean-history snapshot of the reviewed tree. Full development history is
+retained in the private source repo."
+  say "release message: generic default for '$rn' (add .publish-message or set \$PUBLISH_MESSAGE for a repo-specific one)"
+fi
+
+git -C "$OUT_DIR" -c user.name="$NAME" -c user.email="$EMAIL" commit -q -m "$COMMIT_MSG"
+
+# ── join orphaned release tags back onto main (criterion I5) ──────────────
+JOINED=""
+if [[ "$BASED" -eq 1 && "${JOIN_ORPHANED_RELEASES:-1}" == "1" ]]; then
+  # release commits not reachable from the new snapshot (bash 3.2: no mapfile)
+  orphan_commits=()
+  orphan_tags=""
+  for t in $(git -C "$OUT_DIR" tag --list 'v*' --sort=v:refname); do
+    [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+    c="$(git -C "$OUT_DIR" rev-parse "$t^{commit}")"
+    git -C "$OUT_DIR" merge-base --is-ancestor "$c" HEAD && continue
+    orphan_tags="$orphan_tags $t"
+    orphan_commits+=("$c")
+  done
+  if [[ "${#orphan_commits[@]}" -gt 0 ]]; then
+    # keep only the tips: a commit already an ancestor of another is reached through it
+    parents=(-p "$(git -C "$OUT_DIR" rev-parse refs/remotes/origin/main)")
+    seen=" "
+    for c in "${orphan_commits[@]}"; do
+      [[ "$seen" == *" $c "* ]] && continue
+      seen="$seen$c "
+      tip=1
+      for o in "${orphan_commits[@]}"; do
+        if [[ "$o" != "$c" ]] && git -C "$OUT_DIR" merge-base --is-ancestor "$c" "$o"; then
+          tip=0; break
+        fi
+      done
+      [[ "$tip" -eq 1 ]] && parents+=(-p "$c")
+    done
+    JOIN_MSG="$COMMIT_MSG
+
+Joins release tags that an earlier history reset left unreachable from
+main:$orphan_tags. The tree is this snapshot's tree; the extra parents add
+ancestry only, so every released tag is reachable from main again (I5)."
+    joined="$(git -C "$OUT_DIR" -c user.name="$NAME" -c user.email="$EMAIL" \
+      commit-tree "$(git -C "$OUT_DIR" rev-parse 'HEAD^{tree}')" "${parents[@]}" -m "$JOIN_MSG")"
+    git -C "$OUT_DIR" update-ref refs/heads/main "$joined"
+    JOINED="$orphan_tags"
+    say "joined orphaned release tags onto main:$orphan_tags ($(( ${#parents[@]} / 2 - 1 )) extra parent(s))"
+  fi
+fi
 
 hr
 say "✓ clean-history snapshot ready:  $OUT_DIR"
@@ -130,8 +202,13 @@ say "  commits: $(git -C "$OUT_DIR" rev-list --count HEAD)   files: $(git -C "$O
 hr
 if [[ "$BASED" -eq 1 ]]; then
   orphaned="$(git -C "$OUT_DIR" tag --no-merged HEAD | tr '\n' ' ')"
+  if [[ -n "$JOINED" ]]; then
+    echo "  joined back onto main (merge parents, tree unchanged):$JOINED"
+  fi
   if [[ -n "$orphaned" ]]; then
-    echo "  ⚠ WARNING: tags already NOT reachable from public main: $orphaned"
+    echo "  ⚠ WARNING: tags still NOT reachable from the snapshot: $orphaned"
+  else
+    echo "  ✓ every tag on the public repo is reachable from the snapshot"
   fi
   echo "  When YOU decide to go public, from $OUT_DIR run (a fast-forward, no force):"
   echo

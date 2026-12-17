@@ -130,3 +130,49 @@ allowed_signers line:
    `git -c gpg.ssh.allowedSignersFile=<allowed_signers> verify-tag <tag>`.
 
 Same signing key and trust root for both; a verifier picks the namespace by surface.
+
+## 8. Regional chains and the daily cross-region root (criterion SC7)
+
+Sections 2 to 7 are unchanged for a single-region ledger. A regional evidence root
+(`YUKTI_EVIDENCE_DIR`) holds one chain per region:
+
+```
+<root>/<region>/ledger.jsonl            one chain per region, line format as in 2
+<root>/<region>/TIP_ANCHOR.json         that chain's anchor, format as in 4
+<root>/roots/<YYYY-MM-DD>.json          daily cross-region root
+<root>/roots/<YYYY-MM-DD>.anchor.json   its anchor, format as in 4
+```
+
+A region name matches `^[a-z0-9][a-z0-9-]{0,62}$` and is never `roots`.
+
+**Region genesis.** A regional chain starts from
+
+```
+REGION_GENESIS(region) = sha256_hex(utf8("yukti-region-genesis:" + region))
+```
+
+instead of `GENESIS`: the first line's `prev_entry` is that value, and the tip is
+recomputed as in 3 starting from it. Every entry hash therefore commits to the region
+name, so a line moved in from another region's chain breaks this one. A verifier
+takes the region from the directory that holds the ledger, or from configuration; a
+first `prev_entry` equal to `GENESIS` is a single-region ledger.
+
+**Daily root.** `roots/<day>.json` is `{"day": <day>, "regions": {<region>: <tip>},
+"root": <64-hex>}` with exactly those three keys, where
+
+```
+root = sha256_hex(utf8(json.dumps({"day": day, "regions": {r: tips[r] for r in sorted(tips)}},
+                                  sort_keys=True, separators=(",", ":"))))
+```
+
+It commits to region tips (hashes) only: no record content leaves a region through
+it. It verifies when `root` re-derives from the stored tips and every stored tip is
+the recomputed entry hash of some line of that region's current chain (the chain only
+grew since). Its anchor signs the `root` value, with the namespace of 5.
+
+**Cadence.** A region is due when a record older than one hour (by the minimum
+record timestamp after the anchored tip) is not covered by its anchor; once any
+record predates the current UTC day, the previous day's root must exist and be
+anchored. `yukti anchor-due <root>` reports both. Signing stays operator-run:
+`scripts/anchor-tip.sh <root>/<region> <run-id>` hourly, and
+`scripts/anchor-tip.sh <root>/roots/<day>.json <run-id>` daily.

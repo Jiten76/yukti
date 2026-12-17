@@ -4,6 +4,73 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+Regional evidence (SC7) is a new capability, opt-in, with new configuration.
+With no region configured, every verdict and record is as in 0.3.0: a 513-span
+decision differential against 0.3.0's tip shows no difference. Ledgers carry
+the engine version, so a ledger written by 0.3.0 replays only under 0.3.0, as
+before. Also: no LLM in the decision path is now enforced in CI (I1), memory
+stays bounded in a session that never ends (SC2), releases are checked on tag
+push and orphaned release tags are joined back onto main (I5), and
+`VERIFY.md` walks a stranger through checking the release (F1).
+
+### Added
+
+- Regional evidence (review criterion SC7): one chain per region, each
+  anchored at least hourly, plus a daily cross-region root; no record leaves
+  its region. `YUKTI_PRINCIPAL_REGIONS` (`principal=region,...`),
+  `YUKTI_DEFAULT_REGION` and `YUKTI_EVIDENCE_DIR`, or
+  `create_app(regions=RegionConfig(...))`. The region comes from the
+  authenticated principal through operator configuration, never from a span.
+  Each region is its own governance domain, with its own runtime, chain,
+  flow tracker, work queue, taint, sessions and envelopes. A regional chain
+  starts from `sha256("yukti-region-genesis:" + region)`, so a line moved
+  between regions breaks the chain, and a store refuses another region's
+  ledger. `yukti region-root` writes the daily root (region tips only),
+  `yukti verify-region-root` re-derives it, and `yukti anchor-due` reports a
+  region with a record unanchored past the hour or a missing daily root. The
+  signing stays the operator's: `scripts/anchor-tip.sh` now takes a region
+  directory (hourly) or a root file (daily). `verify-evidence` takes a
+  regional root or `--region`, and `replay` works per region. The format is
+  in `docs/anchor-format.md` section 8. The live dashboard stream and Slack
+  carry the default region only.
+- `VERIFY.md` (F1): a stranger verifies the signed release against the
+  published trust root, runs the suite, replays a committed ledger and checks
+  one decision by hand. `examples/replay_pack` is that ledger: real output of
+  the served engine on a fixed clock, byte-for-byte reproducible, with a
+  stdlib-only viewer (`show.py`) for the hand check.
+- No LLM in the decision path, enforced (I1): CI step
+  `no-llm-in-decision-path (I1)` fails if any module under `src/yukti`
+  imports a model client. It checks this statically (import, from-import,
+  `import_module` and `__import__` strings) and at runtime (`sys.modules`
+  after importing every module).
+- Release consistency on tag push (I5): CI job `release-consistency (I5)`
+  requires tag == `pyproject` version == `__version__` == newest CHANGELOG
+  release (`scripts/check-release.py`), the tag reachable from main, and an
+  annotated tag signed by the pinned trust root.
+
+### Changed
+
+- `scripts/make-public-snapshot.sh` joins orphaned release tags back onto
+  main (I5). When a public release tag is not an ancestor of public main, the
+  snapshot commit becomes a merge: its first parent is public main, so the
+  push stays a fast-forward, and its other parents are the orphaned release
+  commits. Its tree is exactly the snapshot tree. No tag is moved or
+  re-signed, and no history is rewritten. A dry run against the public repo
+  makes all 12 release tags, v0.1.0 to v0.3.0, ancestors of main.
+
+### Performance
+
+- Bounded memory in a session that never ends (SC2). The redactor's
+  clean-string cache admitted every value on first sight, so each span's
+  unique trace-span id was retained, about 110 bytes per event until the
+  cache filled. A fixed bit array now admits a string on its second
+  sighting only, and the cap is unchanged. Retained memory per event in one
+  long session falls from about 122 to about 14 bytes (target: under 50).
+  1M events in one session add no peak RSS between 100k and 1M events.
+  Throughput holds at about 7,500 events/s.
+
 ## [0.3.0] - 2026-12-13
 
 Credibility-audit release. Engine behaviour changes: verdicts can change, and no

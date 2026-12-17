@@ -21,6 +21,11 @@ jobs:
           cache: pip
       - name: Install
         run: pip install -e ".[dev]"
+      - name: no-llm-in-decision-path (I1)
+        # Fails if any module under src/yukti imports a model client, by AST
+        # scan (import, from-import, import_module, __import__) and by
+        # importing every module and checking sys.modules.
+        run: pytest tests/test_no_llm_in_decision_path.py -q
       - name: Lint (ruff)
         run: ruff check src/yukti tests examples
       - name: Types (mypy --strict)
@@ -36,3 +41,36 @@ jobs:
           python examples/data-leak-prevention/demo.py > /dev/null
           python examples/risk-engineering/demo.py > /dev/null
           python examples/cyber-governance/demo.py > /dev/null
+
+  release:
+    # Review criterion I5: every release is a signed tag reachable from main,
+    # with version, tag and changelog in agreement. Runs on a tag push only.
+    name: release-consistency (I5)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
+      # the pinned trust root: the only key a release tag may be signed with
+      TRUST_ROOT: SHA256:H7P0E5VGLTFE3/1sLrzFUiwXZ0q9FZ6Jyklpz0+xv3E
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: tag == pyproject == __version__ == newest CHANGELOG entry
+        run: python scripts/check-release.py "$TAG"
+      - name: tag is reachable from main
+        run: |
+          git fetch -q origin main
+          git merge-base --is-ancestor "$TAG^{commit}" origin/main
+      - name: tag is signed by the pinned trust root
+        run: |
+          # the annotated tag object itself (checkout may leave a lightweight ref)
+          git fetch -q --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git cat-file -t "$TAG")" = tag
+          curl -fsSL https://raw.githubusercontent.com/Jiten76/evidence-anchors/main/allowed_signers \
+            -o "$RUNNER_TEMP/allowed_signers"
+          ssh-keygen -lf "$RUNNER_TEMP/allowed_signers" | grep -qF "$TRUST_ROOT"
+          git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" verify-tag "$TAG"

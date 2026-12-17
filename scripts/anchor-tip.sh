@@ -19,6 +19,14 @@
 # This is operator-run and needs the private signing key. A governed run never does
 # it for itself; publishing the anchor is a deliberate, separate step.
 #
+# Regional evidence (criterion SC7): <pack-dir> may be a region directory of a
+# regional evidence root (<root>/<region>, holding that region's ledger.jsonl; run
+# hourly per region), or a daily cross-region root FILE written by
+# `yukti region-root` (<root>/roots/<day>.json; run daily). For a root file the
+# signed value is the root hash, and the anchor is written beside it as
+# <root>/roots/<day>.anchor.json. `yukti anchor-due <root>` reports any region or
+# day whose anchor is overdue.
+#
 # Usage:
 #   SIGNING_KEY=~/.ssh/<key> SIGNER_IDENTITY=anchor@your-org \
 #   ANCHOR_REPO=~/code/evidence-anchors \
@@ -38,13 +46,20 @@ ANCHOR_REMOTE_NAME="${ANCHOR_REMOTE_NAME:-github.com/Jiten76/evidence-anchors}"
 : "${SIGNING_KEY:?set SIGNING_KEY to the private signing key path}"
 : "${SIGNER_IDENTITY:?set SIGNER_IDENTITY to the signer identity in allowed_signers}"
 
-LEDGER="$PACK_DIR/ledger.jsonl"
-[ -f "$LEDGER" ] || { echo "no ledger at $LEDGER" >&2; exit 1; }
+if [ -f "$PACK_DIR" ]; then
+  # a daily cross-region root: sign its root hash (re-derived from its tips)
+  ANCHOR_OUT="${PACK_DIR%.json}.anchor.json"
+else
+  LEDGER="$PACK_DIR/ledger.jsonl"
+  [ -f "$LEDGER" ] || { echo "no ledger at $LEDGER" >&2; exit 1; }
+  ANCHOR_OUT="$PACK_DIR/TIP_ANCHOR.json"
+fi
 
 # Recompute the tip from the ledger's current bytes (never trust an in-pack tip
-# file), and confirm it matches PUBLISHED_TIP.txt if the pack ships one.
-TIP="$(python -c 'import sys; from yukti.core.evidence.chain_file import tip_of; print(tip_of(sys.argv[1]))' "$LEDGER")"
-if [ -f "$PACK_DIR/PUBLISHED_TIP.txt" ]; then
+# file), and confirm it matches PUBLISHED_TIP.txt if the pack ships one. A regional
+# ledger is recomputed from its region's genesis; a root file's hash is re-derived.
+TIP="$(python -c 'import sys; from yukti.core.evidence.regional import anchor_target; print(anchor_target(sys.argv[1]))' "$PACK_DIR")"
+if [ -d "$PACK_DIR" ] && [ -f "$PACK_DIR/PUBLISHED_TIP.txt" ]; then
   PUBLISHED="$(tr -d '[:space:]' < "$PACK_DIR/PUBLISHED_TIP.txt")"
   if [ "$TIP" != "$PUBLISHED" ]; then
     echo "recomputed tip ${TIP:0:12}... != in-pack PUBLISHED_TIP.txt ${PUBLISHED:0:12}..." >&2
@@ -62,7 +77,7 @@ ssh-keygen -Y sign -f "$SIGNING_KEY" -n "$SIG_NAMESPACE" "$WORK/tip" >/dev/null
 SIGNATURE="$(cat "$WORK/tip.sig")"
 
 # Carry the signed anchor inside the pack so an offline verifier has it to hand.
-python - "$PACK_DIR/TIP_ANCHOR.json" "$TIP" "$SIGNER_IDENTITY" "$ANCHOR_REMOTE_NAME" "anchors/$RUN_ID.json" "$WORK/tip.sig" <<'PY'
+python - "$ANCHOR_OUT" "$TIP" "$SIGNER_IDENTITY" "$ANCHOR_REMOTE_NAME" "anchors/$RUN_ID.json" "$WORK/tip.sig" <<'PY'
 import json, sys
 out, tip, identity, repo, ref, sigfile = sys.argv[1:7]
 with open(sigfile) as fh:
@@ -77,7 +92,7 @@ PY
 
 if [ -z "${ANCHOR_REPO:-}" ]; then
   echo
-  echo "TIP_ANCHOR.json written into the pack. Set ANCHOR_REPO to also publish the"
+  echo "$ANCHOR_OUT written. Set ANCHOR_REPO to also publish the"
   echo "signed tip to the append-only anchor repo (the out-of-band copy)."
   exit 0
 fi
@@ -90,7 +105,7 @@ if [ -e "$DEST" ]; then
   echo "$DEST already exists in the anchor repo; anchors are immutable per run - refusing to overwrite" >&2
   exit 1
 fi
-cp "$PACK_DIR/TIP_ANCHOR.json" "$DEST"
+cp "$ANCHOR_OUT" "$DEST"
 cp "$WORK/tip.sig" "anchors/$RUN_ID.sig"
 git add "$DEST" "anchors/$RUN_ID.sig"
 

@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 686 tests and `mypy --strict` green on every push; five governance
+**The proof.** 738 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 686 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 738 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -287,6 +287,17 @@ detected: the verifier names the line. Deleting from the *tail*, though,
 leaves nothing after it to break, so tail-truncation is caught by the
 out-of-band tip anchor (below), not this offline check.
 
+**Regional evidence.** For data residency, set `YUKTI_PRINCIPAL_REGIONS`
+(`principal=region,...`, operator configuration, never read from a span),
+`YUKTI_DEFAULT_REGION` and `YUKTI_EVIDENCE_DIR`: each region then runs as its own
+governance domain with its own chain at `<dir>/<region>/ledger.jsonl`, bound to
+its region from the first line, so no record leaves its region.
+`yukti region-root` writes a daily cross-region root that commits to region tips
+(hashes) only, and `yukti anchor-due` reports any region with a record left
+unanchored past the hour or a day without an anchored root. Signing stays the
+operator's step (`scripts/anchor-tip.sh`, hourly per region and daily for the
+root); the format is in [`docs/anchor-format.md`](docs/anchor-format.md).
+
 Values under sensitive keys are redacted before they reach the ledger. A value
 under a sensitive key (authorization, cookie, token, api_key, password and the
 like) is replaced with a salted fingerprint `<redacted:FP>` **before** the
@@ -336,7 +347,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.3.0
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.4.0
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -378,7 +389,11 @@ the Integration plugin contract.
 
 ## Verified engineering evidence
 
-- **686 tests (685 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+**Check it yourself:** [`VERIFY.md`](VERIFY.md) takes about 15 minutes from a
+fresh clone. You verify the signed release against the published trust root,
+run the suite, replay a committed ledger, and check one decision by hand.
+
+- **738 tests (737 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.
@@ -409,7 +424,7 @@ Python 3.11 and 3.13 from a clean install) enforces that on every push:
 | Governance domains | `agent-breakout` · `sre-reliability` · `data-leak-prevention` · `risk-engineering` · `cyber-governance`: five domains, each with demo + tests |
 | Integrations | `opentelemetry` (OTLP JSON ingest, GenAI semconv, `POST /v1/traces`) · `slack` (GATE/DENY escalation via incoming webhook) · `webhook` (outbound reference) |
 | Durable evidence | `ChainFileEvidenceStore`: append-only hash-chained ledger, restart-safe, bounded in-memory index (`max_index`), `yukti verify-evidence`, `yukti replay` |
-| CLI | `yukti version · doctor · demo · serve --mode breakout · verify-evidence · verify-anchor · replay` |
+| CLI | `yukti version · doctor · demo · serve --mode breakout · verify-evidence · verify-anchor · replay · region-root · verify-region-root · anchor-due` |
 
 Two boundaries, named explicitly: **enforcement** (the actual kill) is out of
 scope by design (Yukti decides and evidences, a gateway enforces); and the

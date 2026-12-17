@@ -59,6 +59,7 @@ from yukti.core.evidence.base import (
 )
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.evidence.redaction import DEFAULT_REDACT_KEYS, Redacted
+from yukti.core.evidence.regional import genesis_for, region_genesis
 
 _GENESIS = "0" * 64
 
@@ -112,6 +113,7 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         redact_salt: str = "yukti-evidence",
         max_index: int | None = None,
         bloom_bits: int = 1 << 24,
+        region: str | None = None,
     ) -> None:
         super().__init__(
             redact_secrets=redact_secrets,
@@ -120,7 +122,11 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
             max_records=max_index,
         )
         self.path = Path(path)
-        self._tip = _GENESIS
+        #: the region this chain belongs to (criterion SC7); ``None`` is the
+        #: single-region ledger, whose chain starts from the all-zero genesis
+        self.region = region
+        self._genesis = region_genesis(region) if region is not None else _GENESIS
+        self._tip = self._genesis
         # fixed-size membership filter over every address in the file (2 MiB at
         # the default; ~1% false positives at ~1.7M records, rising after that,
         # which costs only extra file scans, never a wrong answer)
@@ -176,7 +182,11 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
 
     def _replay(self) -> None:
         """Load the existing chain into the in-memory index (no verification -
-        use ``verify_chain_file`` for that; a corrupt line here fails loudly)."""
+        use ``verify_chain_file`` for that; a corrupt line here fails loudly).
+
+        The first line must start from this store's genesis: a regional
+        store never appends to another region's chain (or to a single-region
+        ledger), and the reverse (SC7)."""
         with self.path.open() as fh:
             for line_no, line in enumerate(fh, start=1):
                 if not line.strip():
@@ -184,6 +194,12 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
                 try:
                     entry = json.loads(line)
                     record = _record_from_dict(entry["record"])
+                    if self._tip == self._genesis and str(entry["prev_entry"]) != self._genesis:
+                        raise ValueError(
+                            f"chain does not start from the "
+                            f"{'region ' + repr(self.region) if self.region else 'single-region'}"
+                            " genesis; refusing to append to another region's ledger"
+                        )
                     self._tip = str(entry["entry_sha256"])
                 except (KeyError, ValueError) as exc:
                     raise ValueError(
@@ -264,18 +280,24 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         return sha
 
 
-def verify_chain_file(path: str | Path) -> tuple[int, list[str]]:
+def verify_chain_file(path: str | Path, region: str | None = None) -> tuple[int, list[str]]:
     """Walk a chain file and check both integrity properties.
 
     Returns ``(records_verified, problems)`` - an intact chain returns an
     empty problem list. Each problem names the line and what broke, so a
     corrupt or naively-edited ledger is not just detected but located. (See the
     module docstring for the unkeyed-chain threat-model scope.)
+
+    A regional chain (SC7) must start from its region's genesis: ``region``
+    names it, or it is the name of the directory holding the ledger
+    (``<root>/<region>/ledger.jsonl``). A single-region ledger starts from the
+    all-zero genesis, as every ledger before regions did. A line moved in from
+    another region's chain breaks this one.
     """
     path = Path(path)
     problems: list[str] = []
     count = 0
-    prev = _GENESIS
+    prev, _ = genesis_for(path, region)
     with path.open() as fh:
         for line_no, line in enumerate(fh, start=1):
             if not line.strip():
@@ -306,7 +328,7 @@ def verify_chain_file(path: str | Path) -> tuple[int, list[str]]:
     return count, problems
 
 
-def tip_of(path: str | Path) -> str:
+def tip_of(path: str | Path, region: str | None = None) -> str:
     """Recompute the chain tip from the ledger's current bytes.
 
     Chains on *recomputed* entry hashes, not the stored ``entry_sha256`` values, so
@@ -316,11 +338,13 @@ def tip_of(path: str | Path) -> str:
     different tip, and the signature over the original tip no longer matches. Returns
     the genesis value for an absent or empty ledger, and stops at the last chainable
     line if a later line is unreadable (``verify_chain_file`` reports that defect).
+    A regional chain is recomputed from its region's genesis (see
+    :func:`verify_chain_file`), so its tip commits to the region name too.
     """
     path = Path(path)
     if not path.exists():
-        return _GENESIS
-    prev = _GENESIS
+        return region_genesis(region) if region is not None else _GENESIS
+    prev, _ = genesis_for(path, region)
     with path.open() as fh:
         for line in fh:
             if not line.strip():

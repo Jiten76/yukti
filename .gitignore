@@ -80,3 +80,4 @@ yukti.log.*
 # Publish tooling - the denylist is LOCAL ONLY so its terms never enter the repo.
 # (The clean-history snapshot is written to a sibling dir, outside this repo.)
 .publish-denylist
+.publish-message

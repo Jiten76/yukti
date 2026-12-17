@@ -210,8 +210,13 @@ def test_hex_strings_are_not_cached_and_eviction_is_bounded() -> None:
     before = redaction_mod._CLEAN_MAX
     try:
         redaction_mod._CLEAN_MAX = 4
+        once = f"plain-value-once-{SALT}-x"
+        redact({"v": once}, redact_keys=KEYS, salt=SALT)
+        assert once not in redaction_mod._clean  # first sighting: not admitted
         for i in range(10):
-            redact({"v": f"plain-value-{i}-x"}, redact_keys=KEYS, salt=SALT)
+            # admitted on the second sighting (SC2 admission filter)
+            for _ in range(2):
+                redact({"v": f"plain-value-{i}-x"}, redact_keys=KEYS, salt=SALT)
         assert len(redaction_mod._clean) <= 4
         assert "plain-value-9-x" in redaction_mod._clean
     finally:
