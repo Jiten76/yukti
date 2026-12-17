@@ -633,15 +633,39 @@
     // Switch governance domain live - the server swaps the runtime and
     // broadcasts mode_changed, which resets every connected dashboard.
     const modeSel = document.getElementById("mode-select");
+    // Switching the domain is an operator action: a server with credentials
+    // configured refuses it from the dashboard (401/403). On a refusal the
+    // selector is reset to the mode the server reports is still running, and
+    // says why, so the page never shows a domain the server did not switch to.
+    const showRunningMode = async () => {
+      try {
+        const meta = await (await fetch("/api/meta")).json();
+        if (meta.mode) modeSel.value = meta.mode;
+      } catch (err) {
+        console.warn("could not read the running mode:", err);
+      }
+    };
     if (modeSel) modeSel.addEventListener("change", async (ev) => {
       const mode = ev.target.value;
       modeSel.disabled = true;
       try {
-        await fetch("/api/mode", {
+        const resp = await fetch("/api/mode", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode }),
         });
+        if (resp.ok) {
+          modeSel.title = "";
+        } else {
+          await showRunningMode();
+          modeSel.title = resp.status === 401 || resp.status === 403
+            ? "Switching the governance domain needs an operator credential."
+            : `The server refused the switch (HTTP ${resp.status}).`;
+          console.warn("mode switch refused:", resp.status);
+        }
+      } catch (err) {
+        await showRunningMode();
+        console.warn("mode switch failed:", err);
       } finally {
         modeSel.disabled = false;
       }

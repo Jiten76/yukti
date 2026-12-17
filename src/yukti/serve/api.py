@@ -503,6 +503,7 @@ def _domain_for(state: Any, principal: str | None) -> Any:
 
 _INGEST_TOKENS_ENV = "YUKTI_INGEST_TOKENS"
 _DEV_UNAUTHENTICATED_ENV = "YUKTI_ALLOW_UNAUTHENTICATED_INGEST"
+_OPERATOR_TOKENS_ENV = "YUKTI_OPERATOR_TOKENS"
 _TAINT_WINDOW_ENV = "YUKTI_TAINT_WINDOW_SECONDS"
 _SESSION_IDLE_ENV = "YUKTI_SESSION_IDLE_SECONDS"
 _SESSION_MAX_ENV = "YUKTI_SESSION_MAX_SECONDS"
@@ -523,6 +524,67 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _bearer(request: Request) -> str:
+    auth = request.headers.get("authorization", "")
+    scheme, _, presented = auth.partition(" ")
+    return presented.strip() if scheme.lower() == "bearer" else ""
+
+
+def _match_token(presented: str, table: Mapping[str, str]) -> str | None:
+    """Constant-time lookup of a presented bearer token in a token -> principal map."""
+    match: str | None = None
+    if presented:
+        for token, principal in table.items():
+            if hmac.compare_digest(token.encode(), presented.encode()):
+                match = principal
+    return match
+
+
+#: Recorded as ``declared_by`` when the control plane is open (no credential
+#: configured anywhere, or the explicit development flag): the record says so.
+UNAUTHENTICATED_DEMO_OPERATOR = "unauthenticated-demo"
+
+
+def _require_operator(request: Request) -> str:
+    """Authorize a control-plane change (declare an envelope, switch the mode).
+
+    The governed boundary is the operator's to declare, never the agent's. An
+    agent's ingest credential is refused here even though it is valid on
+    ``/v1/traces``: an agent able to widen its own envelope would turn its own
+    DENY into ALLOW, which is self-authorization. Rules:
+
+    * a bearer token in ``operator_principals`` is accepted and its operator
+      name is returned (it is recorded on the envelope's evidence record);
+    * with no credential configured anywhere (a pure local demo) or with the
+      development flag on, the control plane stays open and the record says
+      ``unauthenticated-demo``;
+    * otherwise an ingest credential gets 403 and anything else gets 401.
+    """
+    state = request.app.state
+    presented = _bearer(request)
+    operator = _match_token(presented, state.operator_principals)
+    if operator is not None:
+        return operator
+    nothing_configured = not (
+        state.operator_principals or state.ingest_principals or state.cert_principals
+    )
+    if nothing_configured or state.allow_unauthenticated_ingest:
+        return UNAUTHENTICATED_DEMO_OPERATOR
+    if _match_token(presented, state.ingest_principals) is not None or (
+        state.trusted_cert_header
+        and request.headers.get(state.trusted_cert_header, "").strip() in state.cert_principals
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="an ingest credential cannot declare or change governance; "
+            "use an operator credential (YUKTI_OPERATOR_TOKENS)",
+        )
+    raise HTTPException(
+        status_code=401,
+        detail="operator credential required (YUKTI_OPERATOR_TOKENS)",
+    )
+
+
 def _authenticated_principal(request: Request) -> str | None:
     """The ingest caller's identity as the PLATFORM establishes it, never as the
     span claims it.
@@ -535,16 +597,10 @@ def _authenticated_principal(request: Request) -> str | None:
     when no registered credential is presented.
     """
     state = request.app.state
-    auth = request.headers.get("authorization", "")
-    scheme, _, presented = auth.partition(" ")
-    if scheme.lower() == "bearer" and presented:
-        match: str | None = None
-        for token, principal in state.ingest_principals.items():
-            # compare every entry in constant time; never short-circuit on a hit
-            if hmac.compare_digest(token.encode(), presented.strip().encode()):
-                match = principal
-        if match is not None:
-            return match
+    # compare every entry in constant time; never short-circuit on a hit
+    match = _match_token(_bearer(request), state.ingest_principals)
+    if match is not None:
+        return match
     header = state.trusted_cert_header
     if header:
         subject = request.headers.get(header, "").strip()
@@ -764,7 +820,7 @@ async def record_activation(state: Any, limits: StateLimits, at: float) -> str:
 
 
 async def register_envelope_doc(
-    state: Any, doc: dict[str, Any], at: float
+    state: Any, doc: dict[str, Any], at: float, declared_by: str | None = None
 ) -> tuple[str, TaskEnvelope, str]:
     """Register an operator-declared envelope and evidence it with its canonical
     bytes, so a replay can recover the envelope from its digest."""
@@ -788,6 +844,7 @@ async def register_envelope_doc(
                 "envelope": envelope_to_dict(env),
                 "governance_bundle": state.governance_bundle,
                 "received_at": at,
+                "declared_by": declared_by,
             },
             timestamp=at,
         )
@@ -1270,6 +1327,7 @@ def create_app(
     run_simulator: bool = True,
     unbound_agent_decision: Decision | None = None,
     ingest_principals: Mapping[str, str] | None = None,
+    operator_principals: Mapping[str, str] | None = None,
     trusted_cert_header: str | None = None,
     cert_principals: Mapping[str, str] | None = None,
     allow_unauthenticated_ingest: bool | None = None,
@@ -1417,6 +1475,17 @@ def create_app(
         if ingest_principals is not None
         else _parse_ingest_tokens(os.environ.get(_INGEST_TOKENS_ENV, ""))
     )
+    app.state.operator_principals = dict(
+        operator_principals
+        if operator_principals is not None
+        else _parse_ingest_tokens(os.environ.get(_OPERATOR_TOKENS_ENV, ""))
+    )
+    shared = set(app.state.operator_principals) & set(app.state.ingest_principals)
+    if shared:
+        raise ValueError(
+            "a credential cannot be both an ingest token and an operator token "
+            f"({len(shared)} shared); an agent holding it could declare its own envelope"
+        )
     app.state.trusted_cert_header = trusted_cert_header
     app.state.cert_principals = dict(cert_principals or {})
     app.state.allow_unauthenticated_ingest = (
@@ -1497,6 +1566,7 @@ def create_app(
         swapped in place and all connected clients receive a ``mode_changed``
         event that resets their view.
         """
+        _require_operator(request)
         body = await request.json()
         mode = str(body.get("mode", "")).strip()
         if mode not in MODES:
@@ -1566,6 +1636,7 @@ def create_app(
         fires breakout patterns. All grants are positive: what you don't name
         isn't sanctioned.
         """
+        operator = _require_operator(request)
         doc = await request.json()
         agent = str(doc.get("agent", "")).strip()
         if not agent:
@@ -1574,8 +1645,13 @@ def create_app(
         # an envelope is recorded in the region of the principal it binds (SC7)
         domain = _domain_for(request.app.state, agent)
         with received_at(received):
-            _, env, digest = await register_envelope_doc(domain, doc, received)
-        out = {"agent": agent, "envelope": envelope_to_dict(env), "envelope_sha256": digest}
+            _, env, digest = await register_envelope_doc(domain, doc, received, declared_by=operator)
+        out = {
+            "agent": agent,
+            "envelope": envelope_to_dict(env),
+            "envelope_sha256": digest,
+            "declared_by": operator,
+        }
         if request.app.state.region_config is not None:
             out["region"] = request.app.state.region_config.region_of(agent)
         return out

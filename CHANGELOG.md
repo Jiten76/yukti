@@ -4,6 +4,45 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+A security fix that changes the control-plane contract, so a minor release.
+Verdicts on any given envelope are unchanged; what changes is who may declare
+or change the envelope and the governance mode.
+
+### Security
+
+- An agent could declare or widen its own envelope. `POST /v1/envelopes` and
+  `POST /api/mode` accepted any caller, so a governed agent holding only its
+  ingest token could widen its own egress allowlist and turn its own DENY into
+  ALLOW, or switch the server out of the mode that judges it. Both routes now
+  take an operator credential (`YUKTI_OPERATOR_TOKENS`, or
+  `create_app(operator_principals=...)`), separate from ingest credentials:
+  an ingest token gets 403, a missing or unknown credential 401, and a token
+  configured in both roles is refused at startup. A pure local demo with no
+  credential configured, or the explicit development flag, keeps the control
+  plane open and records `unauthenticated-demo`.
+
+### Changed
+
+- Every envelope record names the operator that declared it (`declared_by`),
+  and replay carries it through. The committed replay pack is rebuilt: the
+  same decisions with the same payloads, plus `declared_by` on the two
+  envelope records.
+- The dashboard's mode switcher reports a refused switch and resets to the
+  mode the server is still running, instead of showing a mode that never took
+  effect.
+- The live-agent demo declares its envelope with an operator credential and no
+  longer ignores a refused declaration.
+
+### Migration
+
+- Integrations that declare envelopes on a server with ingest tokens
+  configured must now send an operator credential. Configure
+  `YUKTI_OPERATOR_TOKENS` and send it as `Authorization: Bearer` on
+  `/v1/envelopes` and `/api/mode`; keep agents' tokens in
+  `YUKTI_INGEST_TOKENS` only.
+
 ## [0.4.2] - 2026-12-17
 
 Tooling only, so a tag build goes green. No engine change: every verdict,

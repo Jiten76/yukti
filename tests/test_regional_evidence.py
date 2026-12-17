@@ -53,6 +53,11 @@ from yukti.core.evidence.regional import (
 from yukti.serve.api import RegionConfig, create_app
 from yukti.serve.replay import replay_main
 
+#: The envelope is the operator's to declare; agents' ingest tokens are refused there.
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 REPO = Path(__file__).resolve().parents[1]
 EU, US = "eu-west", "us-east"
 TOKENS = {"tok-eu": "eu-agent", "tok-us": "us-agent", "tok-ap": "ap-agent"}
@@ -105,15 +110,15 @@ def _regional_app(tmp: Path, clock: _Clock) -> TestClient:
     cfg = RegionConfig(
         principal_regions={"eu-agent": EU, "us-agent": US}, default=US, evidence_dir=tmp
     )
-    c = TestClient(create_app(run_simulator=False, ingest_principals=TOKENS, regions=cfg, clock=clock))
+    c = TestClient(create_app(run_simulator=False, ingest_principals=TOKENS, operator_principals=OPERATORS, regions=cfg, clock=clock))
     c.__enter__()
     return c
 
 
 def _drive(c: TestClient) -> list[tuple[str, str]]:
     out = []
-    for tok, agent in (("tok-eu", "eu-agent"), ("tok-us", "us-agent")):
-        r = c.post("/v1/envelopes", json=_envelope(agent), headers={"Authorization": f"Bearer {tok}"})
+    for agent in ("eu-agent", "us-agent"):
+        r = c.post("/v1/envelopes", json=_envelope(agent), headers=OPERATOR_HEADERS)
         assert r.status_code == 200, r.text
     for rnd in range(3):
         for tok, tag, agent in (("tok-eu", "EU", "eu-agent"), ("tok-us", "US", "us-agent")):
@@ -258,7 +263,7 @@ def test_decisions_match_a_single_region_server(
     _, regional_decisions = regional
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
     monkeypatch.setenv("YUKTI_EVIDENCE_PATH", str(tmp_path / "single.jsonl"))
-    c = TestClient(create_app(run_simulator=False, ingest_principals=TOKENS, clock=_Clock(T0)))
+    c = TestClient(create_app(run_simulator=False, ingest_principals=TOKENS, operator_principals=OPERATORS, clock=_Clock(T0)))
     c.__enter__()
     try:
         single = _drive(c)

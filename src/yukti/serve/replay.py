@@ -242,7 +242,11 @@ class _Replayer:
         at = float(payload.get("received_at", rec.get("timestamp", 0.0)))
         doc_with_agent = {**doc, "agent": payload.get(ENVELOPE_KEY, doc.get("agent", ""))}
         with received_at(at):
-            asyncio.run(self.api.register_envelope_doc(self.state, doc_with_agent, at))
+            asyncio.run(
+                self.api.register_envelope_doc(
+                    self.state, doc_with_agent, at, declared_by=payload.get("declared_by")
+                )
+            )
         self.registered.add(digest)
         self.report.envelopes += 1
 

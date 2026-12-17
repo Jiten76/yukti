@@ -39,17 +39,26 @@ async def _govern_async(
     # principal; the envelope is then selected by that authenticated identity,
     # never by the name the spans claim.
     token = secrets.token_urlsafe(32)
+    # The envelope is declared with a separate operator credential: the agent's
+    # own ingest token is refused on the control plane.
+    operator_token = secrets.token_urlsafe(32)
     app = create_app(
         run_simulator=False,
         unbound_agent_decision=Decision.DENY,
         ingest_principals={token: AGENT},
+        operator_principals={operator_token: "live-agent-operator"},
     )
     # run the real lifespan so activate_mode builds the runtime, then drive the
     # genuine HTTP routes in-process - no app.state surgery.
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://live-agent") as client:
-            await client.post("/v1/envelopes", json=envelope)
+            declared = await client.post(
+                "/v1/envelopes",
+                json=envelope,
+                headers={"Authorization": f"Bearer {operator_token}"},
+            )
+            declared.raise_for_status()
             resp = await client.post(
                 "/v1/traces",
                 json=otel.export("live-agent", spans),

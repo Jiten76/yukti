@@ -132,14 +132,19 @@ def build(out_dir: Path) -> list[tuple[str, str]]:
         app = create_app(
             run_simulator=False,
             ingest_principals=TOKENS,
+            # the envelopes are declared by the operator, never with an agent's token
+            operator_principals={"replay-pack-operator-token": "replay-pack-operator"},
             unbound_agent_decision=Decision.GATE,
             clock=lambda: T0,
         )
         decisions: list[tuple[str, str]] = []
         with TestClient(app) as c:
             for env in ENVELOPES:
-                tok = next(t for t, p in TOKENS.items() if p == env["agent"])
-                r = c.post("/v1/envelopes", json=env, headers={"Authorization": f"Bearer {tok}"})
+                r = c.post(
+                    "/v1/envelopes",
+                    json=env,
+                    headers={"Authorization": "Bearer replay-pack-operator-token"},
+                )
                 r.raise_for_status()
             for tok, spans in EXPORTS:
                 r = c.post("/v1/traces", json=_export(*spans), headers={"Authorization": f"Bearer {tok}"})

@@ -20,6 +20,10 @@ from yukti.core.hitl.base import Intervention, InterventionType, Priority
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
 from yukti.serve.api import StateLimits, create_app
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 TOKEN = "tok-bounded"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ENVELOPE = {
@@ -56,10 +60,13 @@ def test_serve_memory_bounded_under_endless_run(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
     monkeypatch.delenv("YUKTI_EVIDENCE_PATH", raising=False)
     app = create_app(
-        run_simulator=False, ingest_principals={TOKEN: "analyst-agent"}, state_limits=LIMITS
+        run_simulator=False,
+        operator_principals=OPERATORS,
+        ingest_principals={TOKEN: "analyst-agent"},
+        state_limits=LIMITS,
     )
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         for batch in range(40):  # 20,000 spans; every 4th batch is a fresh run
             run = f"run-{batch // 4}"
             spans = [_span_for(run, labels=(i % 50 == 0)) for i in range(500)]
@@ -83,10 +90,13 @@ def test_durable_ledger_index_is_bounded_file_is_complete(
     monkeypatch.setenv("YUKTI_EVIDENCE_PATH", str(ledger))
     small = StateLimits(evidence_window=50, spans_per_export=600)
     app = create_app(
-        run_simulator=False, ingest_principals={TOKEN: "analyst-agent"}, state_limits=small
+        run_simulator=False,
+        operator_principals=OPERATORS,
+        ingest_principals={TOKEN: "analyst-agent"},
+        state_limits=small,
     )
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         for batch in range(4):
             spans = [_span_for(f"run-{batch}") for _ in range(100)]
             assert c.post("/v1/traces", json=_export(*spans), headers=AUTH).status_code == 200
@@ -100,7 +110,10 @@ def test_durable_ledger_index_is_bounded_file_is_complete(
 def test_oversized_export_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
     app = create_app(
-        run_simulator=False, ingest_principals={TOKEN: "analyst-agent"}, state_limits=LIMITS
+        run_simulator=False,
+        operator_principals=OPERATORS,
+        ingest_principals={TOKEN: "analyst-agent"},
+        state_limits=LIMITS,
     )
     with TestClient(app) as c:
         spans = [_span_for("big") for _ in range(601)]
@@ -110,9 +123,9 @@ def test_oversized_export_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_repeated_gate_coalesces_into_one_work_item(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    app = create_app(run_simulator=False, ingest_principals={TOKEN: "analyst-agent"})
+    app = create_app(run_simulator=False, operator_principals=OPERATORS, ingest_principals={TOKEN: "analyst-agent"})
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         spans = [_span_for("loop", target="payroll-db") for _ in range(200)]
         body = c.post("/v1/traces", json=_export(*spans), headers=AUTH).json()
         rt = app.state.runtime

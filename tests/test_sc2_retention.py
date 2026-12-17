@@ -33,6 +33,10 @@ from yukti.serve.api import StateLimits, create_app
 
 TOKEN = "tok-sc2"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+#: The envelope is the operator's to declare; agents' ingest tokens are refused there.
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
 ENVELOPE = {
     "agent": "analyst-agent",
     "task": "t",
@@ -48,13 +52,13 @@ _KEY = "sk-" + "proj-" + "A1b2C3d4E5f6G7h8" + "I9j0K1l2M3n4O5p6"
 def _client(monkeypatch: pytest.MonkeyPatch, limits: StateLimits | None = None) -> TestClient:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
     monkeypatch.delenv("YUKTI_EVIDENCE_PATH", raising=False)
-    kw: dict[str, Any] = {"run_simulator": False, "ingest_principals": {TOKEN: "analyst-agent"}}
+    kw: dict[str, Any] = {"run_simulator": False, "ingest_principals": {TOKEN: "analyst-agent"}, "operator_principals": OPERATORS}
     if limits is not None:
         kw["state_limits"] = limits
     c = TestClient(create_app(**kw))
     c.__enter__()
     c.headers.update(AUTH)
-    assert c.post("/v1/envelopes", json=ENVELOPE).status_code in (200, 201)
+    assert c.post("/v1/envelopes", json=ENVELOPE, headers=OPERATOR_HEADERS).status_code in (200, 201)
     return c
 
 

@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 741 tests and `mypy --strict` green on every push; five governance
+**The proof.** 750 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 741 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 750 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -243,9 +243,22 @@ lie), so the operator declares it out-of-band:
 
 ```bash
 curl -X POST http://localhost:8899/v1/envelopes -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" \
   -d '{"agent": "invoice-reconciler", "task": "reconcile invoices",
        "target_allowlist": ["ledger_read"], "egress_allowlist": ["internal.corp"]}'
 ```
+
+**Only an operator can declare or change governance.** Declaring an envelope
+(`POST /v1/envelopes`) and switching the governance mode (`POST /api/mode`) take
+an operator credential (`YUKTI_OPERATOR_TOKENS="risk-operator=<token>,..."`),
+separate from every agent's ingest credential. An agent's own ingest token is
+refused with 403 and a missing or unknown credential with 401, so an agent
+cannot widen its own envelope and turn its own DENY into ALLOW. A token
+configured as both is rejected at startup. Every envelope record on the ledger
+names the operator that declared it (`declared_by`). With no credential
+configured anywhere (a pure local demo) or with
+`YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1`, the control plane stays open and the
+record says `unauthenticated-demo`.
 
 From then on, every span that agent's credential sends is judged against its envelope. The
 same span that passed ungoverned (`ALLOW`, nothing to judge against) now
@@ -347,7 +360,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.4.2
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.5.0
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -393,7 +406,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **741 tests (740 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **750 tests (749 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

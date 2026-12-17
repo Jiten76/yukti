@@ -14,6 +14,10 @@ from tests.test_serve_dataflow import _export, _span
 from yukti.serve.api import create_app
 from yukti.serve.dedupe import SeenSpans
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 TOKEN = "tok-resend"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ENVELOPE = {
@@ -28,9 +32,9 @@ ENVELOPE = {
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    app = create_app(run_simulator=False, ingest_principals={TOKEN: "analyst-agent"})
+    app = create_app(run_simulator=False, operator_principals=OPERATORS, ingest_principals={TOKEN: "analyst-agent"})
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         yield c
 
 

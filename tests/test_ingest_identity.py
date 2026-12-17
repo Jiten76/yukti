@@ -21,6 +21,10 @@ from fastapi.testclient import TestClient
 from yukti.core.policy.base import Decision
 from yukti.serve.api import _parse_ingest_tokens, create_app
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 ANALYST_TOKEN = "tok-analyst-7f3a"
 ROGUE_TOKEN = "tok-rogue-11c2"
 ENVELOPE = {
@@ -72,12 +76,13 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     app = create_app(
         run_simulator=False,
         unbound_agent_decision=Decision.DENY,
+        operator_principals=OPERATORS,
         ingest_principals={ANALYST_TOKEN: "analyst-agent", ROGUE_TOKEN: "rogue-svc"},
         trusted_cert_header="X-Client-Cert-Subject",
         cert_principals={"CN=analyst-agent,O=corp": "analyst-agent"},
     )
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         yield c
 
 
@@ -176,8 +181,8 @@ def test_missing_credential_without_binding_gate_still_gates(
     never a silent ALLOW: it is GATEd."""
     monkeypatch.setenv("YUKTI_MODE", "breakout")
     monkeypatch.delenv("YUKTI_ALLOW_UNAUTHENTICATED_INGEST", raising=False)
-    with TestClient(create_app(run_simulator=False, ingest_principals={})) as c:
-        c.post("/v1/envelopes", json=ENVELOPE)
+    with TestClient(create_app(run_simulator=False, operator_principals=OPERATORS, ingest_principals={})) as c:
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
         body = c.post("/v1/traces", json=_export("x", _in_envelope("anon-2"))).json()
     assert body["decisions"] == {"GATE": 1}
 

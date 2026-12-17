@@ -16,6 +16,10 @@ from yukti import __version__
 from yukti.scenarios.breakout import envelope_digest, envelope_from_dict
 from yukti.serve.api import create_app
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 TOKEN = "tok-policy-version"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ENVELOPE: dict[str, Any] = {
@@ -29,7 +33,7 @@ ENVELOPE: dict[str, Any] = {
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    app = create_app(run_simulator=False, ingest_principals={TOKEN: "analyst-agent"})
+    app = create_app(run_simulator=False, operator_principals=OPERATORS, ingest_principals={TOKEN: "analyst-agent"})
     with TestClient(app) as c:
         yield c
 
@@ -57,7 +61,7 @@ def _decision_context(c: TestClient, result: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_decision_record_carries_envelope_digest(client: TestClient) -> None:
-    reg = client.post("/v1/envelopes", json=ENVELOPE).json()
+    reg = client.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE).json()
     assert reg["envelope_sha256"] == envelope_digest(envelope_from_dict(ENVELOPE))
     r = _post(client, "01")
     ctx = _decision_context(client, r)
@@ -69,16 +73,16 @@ def test_decision_record_carries_envelope_digest(client: TestClient) -> None:
 
 
 def test_reregistered_envelope_changes_digest_on_later_decisions(client: TestClient) -> None:
-    first = client.post("/v1/envelopes", json=ENVELOPE).json()["envelope_sha256"]
+    first = client.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE).json()["envelope_sha256"]
     before = _decision_context(client, _post(client, "01"))["envelope_sha256"]
     changed = {**ENVELOPE, "target_allowlist": ["warehouse", "lake"]}
-    second = client.post("/v1/envelopes", json=changed).json()["envelope_sha256"]
+    second = client.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=changed).json()["envelope_sha256"]
     after = _decision_context(client, _post(client, "02"))["envelope_sha256"]
     assert first == before and second == after and first != second
 
 
 def test_envelope_registration_is_evidenced(client: TestClient) -> None:
-    digest = client.post("/v1/envelopes", json=ENVELOPE).json()["envelope_sha256"]
+    digest = client.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE).json()["envelope_sha256"]
     rt = client.app.state.runtime  # type: ignore[attr-defined]
     records = asyncio.run(rt.evidence.list_by_trace(f"envelope-analyst-agent-{digest[:12]}"))
     assert records and records[0].payload["envelope_sha256"] == digest
@@ -97,7 +101,7 @@ def test_unbound_and_duplicate_results_carry_the_context(client: TestClient) -> 
 def test_error_record_carries_the_context(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client.post("/v1/envelopes", json=ENVELOPE)
+    client.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
     rt = client.app.state.runtime  # type: ignore[attr-defined]
 
     async def boom(*_a: Any, **_k: Any) -> Any:

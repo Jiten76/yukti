@@ -19,6 +19,10 @@ from yukti.serve.api import StateLimits, create_app
 from yukti.serve.replay import EXIT_OK, replay_ledger, replay_main
 from yukti.serve.sessions import SessionTracker
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 # ── the tracker ──────────────────────────────────────────────────────────────
 
 
@@ -121,13 +125,14 @@ def _serve(
     now = [10_000.0]
     app = create_app(
         run_simulator=False,
+        operator_principals=OPERATORS,
         ingest_principals={TOKEN: "analyst-agent"},
         state_limits=limits,
         clock=lambda: now[0],
     )
     c = TestClient(app)
     c.__enter__()
-    c.post("/v1/envelopes", json=ENVELOPE)
+    c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
     return c, now, ledger
 
 

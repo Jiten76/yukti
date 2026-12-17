@@ -44,6 +44,10 @@ from yukti.serve.replay import (
     replay_main,
 )
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 _ROOT = Path(__file__).resolve().parents[1]
 _PACK = _ROOT / "examples" / "live_agent" / "recordings"
 
@@ -201,6 +205,7 @@ def _mixed_run(
     clock = [1_000_000.0]
     app = create_app(
         run_simulator=False,
+        operator_principals=OPERATORS,
         ingest_principals=TOKENS,
         state_limits=LIMITS,
         clock=lambda: clock[0],
@@ -210,21 +215,20 @@ def _mixed_run(
     last_export: tuple[dict[str, Any], dict[str, str]] | None = None
     with TestClient(app) as c:
         for a in AGENTS:
-            c.post("/v1/envelopes", json=_dataflow_envelope(a, ["reports.corp.example"]))
+            c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=_dataflow_envelope(a, ["reports.corp.example"]))
         mode = "dataflow"
         while n < spans:
             clock[0] += rng.choice([0.5, 1.0, 2.0, 5.0, 45.0 if rng.random() < 0.05 else 3.0])
             if n >= spans // 2 and mode == "dataflow":
                 hitl = c.app.state.runtime.hitl  # type: ignore[attr-defined]
                 stats["coalesced"] += len(hitl._aliases)
-                c.post("/api/mode", json={"mode": "breakout"})
+                c.post("/api/mode", headers=OPERATOR_HEADERS, json={"mode": "breakout"})
                 mode = "breakout"
                 for a in AGENTS:
-                    c.post("/v1/envelopes", json=_breakout_envelope(a))
+                    c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=_breakout_envelope(a))
             if n == spans // 4:
                 # mid-run re-registration: a wider sink, a new envelope digest
-                c.post(
-                    "/v1/envelopes",
+                c.post("/v1/envelopes", headers=OPERATOR_HEADERS,
                     json=_dataflow_envelope(
                         AGENTS[0], ["reports.corp.example", "exfil.evil.example"]
                     ),

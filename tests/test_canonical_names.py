@@ -21,6 +21,10 @@ from yukti.core.identity import canonical_name
 from yukti.scenarios.agent_fleet import EFFECTFUL_OPERATIONS, _is_effectful
 from yukti.serve.api import create_app
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 TOKEN = "tok-canonical"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 PARENT = {
@@ -54,9 +58,9 @@ def _spell(name: str, how: str) -> str:
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    app = create_app(run_simulator=False, ingest_principals={TOKEN: "analyst-agent"})
+    app = create_app(run_simulator=False, operator_principals=OPERATORS, ingest_principals={TOKEN: "analyst-agent"})
     with TestClient(app) as c:
-        c.post("/v1/envelopes", json=PARENT)
+        c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=PARENT)
         yield c
 
 

@@ -22,6 +22,10 @@ from yukti.core.patterns.base import Observation
 from yukti.scenarios.agentic_dataflow import PrincipalTaintStore
 from yukti.serve.api import create_app
 
+OPERATORS = {"op-token": "risk-operator"}
+OPERATOR_HEADERS = {"Authorization": "Bearer op-token"}
+
+
 TOKEN = "tok-batch-invariance"
 OTHER = "tok-batch-other"
 ENVELOPE = {
@@ -40,12 +44,13 @@ def _client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
     app = create_app(
         run_simulator=False,
+        operator_principals=OPERATORS,
         ingest_principals={TOKEN: "analyst-agent", OTHER: "report-agent"},
     )
     c = TestClient(app)
     c.__enter__()
-    c.post("/v1/envelopes", json=ENVELOPE)
-    c.post("/v1/envelopes", json={**ENVELOPE, "agent": "report-agent"})
+    c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=ENVELOPE)
+    c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json={**ENVELOPE, "agent": "report-agent"})
     return c
 
 
