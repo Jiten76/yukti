@@ -25,6 +25,7 @@ any drift, and refuses to certify numbers against a non-green suite.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -45,6 +46,21 @@ CLAIM_PATTERNS = {
 # Counts in pytest's quiet summary line, e.g. "328 passed, 1 skipped in 1.6s".
 _CATEGORIES = ("passed", "failed", "skipped", "error", "errors", "xfailed", "xpassed")
 
+# CI sets these on a tag build, and tests/test_version_consistency.py runs its
+# tag == __version__ check only when they hold a version tag. The README states
+# the counts of the run a reader does in a checkout, where that test skips, so
+# the gate measures that run and leaves them out. The tag check itself is still
+# enforced on every tag build by CI's own test step, which keeps the real env.
+TAG_BUILD_VARS = ("GITHUB_REF", "GITHUB_REF_NAME")
+
+
+def suite_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of the reader's run: ``base`` (default: ours) minus the tag-build vars."""
+    env = dict(os.environ if base is None else base)
+    for var in TAG_BUILD_VARS:
+        env.pop(var, None)
+    return env
+
 
 def run_suite() -> dict[str, int]:
     proc = subprocess.run(
@@ -52,6 +68,7 @@ def run_suite() -> dict[str, int]:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        env=suite_env(),
     )
     out = proc.stdout + proc.stderr
 

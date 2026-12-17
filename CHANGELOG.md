@@ -4,6 +4,23 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-17
+
+Tooling only, so a tag build goes green. No engine change: every verdict,
+record and ledger byte is as in 0.4.1, except that ledgers record 0.4.2 as the
+engine version.
+
+### Fixed
+
+- The README number gate failed every tag build since v0.2.8. On a tag push
+  CI sets `GITHUB_REF` and `GITHUB_REF_NAME`, which turns the skipped tag ==
+  `__version__` test into a pass, so the gate counted one more pass and one
+  fewer skip than the README states. `scripts/check-readme-numbers.py` now
+  runs the suite without those two variables: the run the README describes.
+  The tag check stays enforced on tag builds by CI's test step, which keeps
+  the real environment. `tests/test_number_gate_env.py` pins this without
+  running the suite.
+
 ## [0.4.1] - 2026-12-16
 
 A patch release so the released code has green CI. No engine change: every
