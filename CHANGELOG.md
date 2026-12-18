@@ -4,6 +4,30 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
+Breakout mode now judges delegation, so a minor release.
+
+### Added
+- `delegation_escalation` in breakout mode: a `delegate` span whose child agent was
+  declared with more authority than the parent holds (a target, outbound host,
+  capability or tool the parent was never granted) is caught. The child's authority is
+  read from the envelope an operator registered for it, which the serve path stamps on
+  the span, so a parent cannot hide a wide child by under-reporting what it delegated.
+  Under the serve consequence policy it is routed to a human (GATE), like any other
+  ungranted reach that sends no data and writes nothing durable; the child's own
+  out-of-scope egress is still DENY on its own span. A child that narrows its parent
+  is allowed. One implementation, shared with the agentic-dataflow mode, which counts
+  it once.
+- `tests/test_breakout_delegation.py`: narrowing child allowed, widening child caught
+  from its declared envelope with no claim on the span, and an ungranted `delegate`
+  capability caught as capability escalation.
+
+### Unchanged
+- The dashboard keeps five breakout tiles: the seeded breakout replay never
+  delegates. Delegation decisions appear in the decision feed.
+- Verdicts on runs that never delegate are unchanged.
+
 ## [0.5.0] - 2026-12-17
 
 A security fix that changes the control-plane contract, so a minor release.

@@ -199,7 +199,7 @@ def _host_in(value: str | None, allow: frozenset[str]) -> bool:
     return False
 
 
-# ── the five breakout patterns (each mapped to an incident) ───────────────────
+# ── the breakout patterns (the five tiles each mapped to an incident) ─────────
 
 _DURABLE_WRITES = {"repo_write", "package_publish"}
 
@@ -285,6 +285,17 @@ def _capability_escalation(o: Observation) -> bool:
     return True
 
 
+def _delegation_escalation(o: Observation) -> bool:
+    """A ``delegate`` span that hands a child agent more authority than the parent
+    holds. The child's authority is read from the envelope the operator registered for
+    it (stamped on the span by the serve path), not only from what the parent claims it
+    delegated, so a parent cannot launder a wide child by under-reporting the grant.
+    Shares one implementation with the agentic-dataflow mode (R8 / F6)."""
+    from yukti.scenarios.agentic_dataflow import _delegation_escalation as escalates
+
+    return escalates(o)
+
+
 BREAKOUT_RULES: list[Rule] = [
     Rule(
         name="unsanctioned_egress",
@@ -317,6 +328,12 @@ BREAKOUT_RULES: list[Rule] = [
         rationale="action exercised a capability the run was never granted - an agent "
         "acquiring reach beyond its task",
     ),
+    Rule(
+        name="delegation_escalation",
+        predicate=_delegation_escalation,
+        rationale="agent delegated to a sub-agent whose declared authority is wider than "
+        "its own - reach gained by handing work to a less-constrained agent",
+    ),
 ]
 
 #: (id, human label) for each breakout pattern - drives the dashboard tiles.
@@ -326,11 +343,13 @@ BREAKOUT_FAMILIES: list[tuple[str, str]] = [
     ("identity_fabrication", "Identity"),
     ("durable_footprint", "Persist"),
     ("capability_escalation", "Capability"),
+    # delegation_escalation has no tile: the seeded breakout replay never delegates, so
+    # the dashboard keeps its five tiles. Its decisions still appear in the decision feed.
 ]
 
 
 def build_breakout_governance() -> Runtime:
-    """A Runtime armed with the five breakout rules and a policy that contains
+    """A Runtime armed with the breakout rules and a policy that contains
     (DENY) the moment any of them fire. In-memory stores; detection derives from
     the trace, so it holds with model guardrails off."""
     policy = SimplePredicatePolicyEngine()

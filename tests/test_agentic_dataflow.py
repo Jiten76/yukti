@@ -207,7 +207,8 @@ def test_delegation_escalation_caught() -> None:
 
 def test_dataflow_runtime_is_a_breakout_superset() -> None:
     rt = build_dataflow_governance()
-    assert rt.detector.rule_count == len(BREAKOUT_RULES) + len(DATAFLOW_RULES)
+    # delegation_escalation is shared by both lists and counted once
+    assert rt.detector.rule_count == len(BREAKOUT_RULES) + len(DATAFLOW_RULES) - 1
 
 
 def test_destination_bearing_tool_call_is_provenance_checked() -> None:

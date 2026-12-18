@@ -126,7 +126,7 @@ def fleet_policy_decision(doc: dict[str, Any]) -> Decision:
 
 
 def build_fleet_governance(effectful: frozenset[str] | None = None) -> Runtime:
-    """The runtime armed with the five breakout rules and the consequence-ranked
+    """The runtime armed with the breakout rules and the consequence-ranked
     fleet policy. Pass ``effectful`` to configure the effectful-operation set for
     this deployment; omit it for the built-in default. In-memory stores."""
     policy = SimplePredicatePolicyEngine()

@@ -624,13 +624,17 @@ def dataflow_policy_decision(doc: dict[str, Any]) -> Decision:
 
 
 def build_dataflow_governance() -> Runtime:
-    """A Runtime armed with the five breakout rules *plus* the two data-flow rules
+    """A Runtime armed with the breakout rules *plus* the two data-flow rules
     and the consequence-ranked data-flow policy. In-memory stores; detection
     derives from the trace."""
     policy = SimplePredicatePolicyEngine()
     policy.register("agentic_dataflow_policy", dataflow_policy_decision)
     return Runtime(
-        detector=RuleBasedPatternDetector(BREAKOUT_RULES + DATAFLOW_RULES),
+        # breakout now carries the same delegation_escalation check (one implementation,
+        # defined here); take it once, from DATAFLOW_RULES, so it is never counted twice.
+        detector=RuleBasedPatternDetector(
+            [r for r in BREAKOUT_RULES if r.name != "delegation_escalation"] + DATAFLOW_RULES
+        ),
         policy=policy,
         evidence=InMemoryEvidenceStore(),
         hitl=InMemoryHITLBackend(),
