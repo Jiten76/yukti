@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 753 tests and `mypy --strict` green on every push; five governance
+**The proof.** 757 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 753 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 757 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -130,7 +130,9 @@ evidenced `session_age_exceeded` finding per session and a KRI at `GET /api/kri`
 it never changes a verdict (detect, not enforce). Evicting a principal from the
 bounded session state does not reset its age: a tombstone keeps the start time.
 `delegation_escalation` catches a subagent handed a grant wider than its parent's
-own envelope (grants must narrow down a delegation chain, never widen).
+own envelope (grants must narrow down a delegation chain, never widen). A
+delegation to a child with no operator-declared envelope is routed to a human
+(GATE), since nothing shows it narrows.
 `model_provenance_mismatch` catches an agent running a model whose weight digest
 the envelope does not pin (`model_allowlist`): a model can be materially changed by
 editing a few weights with no retrain and no version bump, so the reliable identity
@@ -360,7 +362,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.0
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.1
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -375,6 +377,18 @@ registered, or the ledger was written by a different engine version or ruleset
 (it never compares across versions). A ledger written before 0.3.0 carries no
 inputs and is reported unreplayable with that reason; the shipped live-agent
 pack is one. Chain integrity is the separate check above.
+
+**Storage cost, a known limit.** Replay and direct evidence cost space. Each
+judged span writes three records: the input as it arrived (about 1.1 KB, what
+replay re-runs), the payload exactly as judged, with the claimed and the
+authenticated identity side by side (about 0.8 KB), and the decision with the
+hashes that tie it to both (about 1.1 KB). Measured on the serve path over 1,000
+decisions with no pattern match, that is about 3 KB per decision, or about 3 GB
+per million; a matched pattern adds one more record. The judged-payload record
+looks like a repeat of the input but is not: dropping it would leave the ledger
+unable to say what a verdict was judged on without running replay. Getting under
+1 KB per decision would need the large content moved to a separate
+content-addressed store with only hashes on the chain, which is not built.
 
 ## How the engine works
 
@@ -406,7 +420,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **753 tests (752 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **757 tests (756 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

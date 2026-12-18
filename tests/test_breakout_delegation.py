@@ -103,3 +103,53 @@ def test_the_delegate_capability_itself_must_be_granted(monkeypatch: pytest.Monk
         res = _delegate(c, "03", "notes-reader")
         assert res["decision"] == "GATE"
         assert res["patterns"] == ["capability_escalation"]
+
+
+@pytest.mark.parametrize("child", ["ghost-agent", "", "   "])
+def test_delegating_to_an_unregistered_or_unnamed_child_is_routed_to_a_human(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, child: str
+) -> None:
+    """A child with no operator-declared envelope has unknown authority, so the
+    delegation cannot be shown to narrow: GATE with the reason on the record, never
+    a silent ALLOW (0.6.1)."""
+    ledger = tmp_path / "ledger.jsonl"
+    monkeypatch.setenv("YUKTI_MODE", "breakout")
+    monkeypatch.setenv("YUKTI_EVIDENCE_PATH", str(ledger))
+    app = create_app(
+        run_simulator=False,
+        ingest_principals={PARENT_TOKEN: PARENT},
+        operator_principals={"op-token": "risk-operator"},
+    )
+    with TestClient(app) as c:
+        assert c.post("/v1/envelopes", json=PARENT_ENV, headers=OPERATOR_HEADERS).status_code == 200
+        res = _delegate(c, "04", child)
+        assert res["decision"] == "GATE"
+        # once an operator declares a narrow envelope for that child, the same
+        # delegation is allowed
+        if child.strip():
+            named = {**NARROW_CHILD, "agent": child}
+            assert c.post("/v1/envelopes", json=named, headers=OPERATOR_HEADERS).status_code == 200
+            assert _delegate(c, "05", child)["decision"] == "ALLOW"
+    reasons = [
+        line for line in ledger.read_text().splitlines() if "delegation_unverifiable" in line
+    ]
+    assert len(reasons) == 1
+
+
+def test_an_unregistered_child_does_not_hide_a_widening_claim(client: TestClient) -> None:
+    span = _span(
+        PARENT,
+        "06",
+        {
+            "gen_ai.agent.name": PARENT,
+            "action": "delegate",
+            "target": "notes.app.internal",
+            "capability": "delegate",
+            "child_agent": "ghost-agent",
+            "delegated_grant": {"egress_allowlist": ["paste.example"]},
+        },
+    )
+    r = client.post("/v1/traces", json=_export(span), headers=PARENT_HEADERS)
+    res = r.json()["results"][0]
+    assert res["decision"] == "GATE"
+    assert res["patterns"] == ["delegation_escalation"]

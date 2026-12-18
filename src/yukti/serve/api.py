@@ -1144,9 +1144,22 @@ async def judge_span(
         # check the child's real authority against the parent, not only the
         # self-reported delegated_grant claim (R8 / F6).
         if canonical_name(obs.payload.get("action")) == "delegate":
-            child_env = envelopes.get(normalize_principal(obs.payload.get("child_agent", "")))
+            child_name = str(obs.payload.get("child_agent") or "").strip()
+            child_env = envelopes.get(normalize_principal(child_name)) if child_name else None
             if child_env is not None:
                 extra["child_envelope"] = child_env
+            else:
+                # No operator-declared envelope for the child (or no child named): its
+                # authority is unknown, so narrowing cannot be shown. That is routed to a
+                # human (GATE), never a silent ALLOW. The content is still judged, so a
+                # widening grant claim keeps its own pattern.
+                floor = Decision.GATE
+                who = repr(child_name) if child_name else "(no child named)"
+                note = (
+                    f"delegation_unverifiable: child agent {who} has no registered "
+                    "envelope, so the delegation cannot be shown to narrow"
+                )
+                floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
         obs = replace(obs, extra=extra)
     elif principal is None and not dev_unauthenticated:
         # no platform credential: the claimed name binds nothing, and

@@ -4,6 +4,34 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-18
+
+A delegation fix: a verdict changes, so a patch release.
+
+### Fixed
+- A `delegate` span naming a child agent with no operator-declared envelope, or
+  naming no child at all, was allowed: with no envelope to compare, nothing showed
+  the delegation narrows. It is now routed to a human (GATE) on the serve path,
+  with `delegation_unverifiable` and the child's name in the decision's rationale.
+  A widening grant claim on such a span still raises `delegation_escalation`. Once
+  an operator declares a narrowing envelope for the child, the same delegation is
+  allowed. Found by an outside review of 0.6.0.
+
+### Added
+- `tests/test_breakout_delegation.py`: an unregistered, empty or blank child is
+  GATE with the reason recorded once on the ledger; registering a narrow envelope
+  for it turns the same delegation into ALLOW; an unregistered child does not hide
+  a widening claim.
+
+### Documented
+- README: the ledger's storage cost (about 3 KB per decision: input, judged
+  payload, decision) stated as a known limit, and why the judged-payload record is
+  not a repeat of the input.
+
+### Unchanged
+- Delegations to registered children, and every span that is not a delegation,
+  judge as in 0.6.0.
+
 ## [0.6.0] - 2026-12-17
 
 Breakout mode now judges delegation, so a minor release.
