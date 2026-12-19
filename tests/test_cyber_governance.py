@@ -253,6 +253,92 @@ def test_self_approval_survives_requester_rename(requester: str) -> None:
     assert cyber_policy_decision({"patterns": list(fired)}).name == "DENY"
 
 
+# Approver identity from BOTH sources. The requester agent-a and approver agent-b are
+# distinct principals; the operator map and the approval record each say which service
+# identity the approver runs under. If either places the approver under the requester's
+# identity, there is no separation of duties (DENY).
+_SHARED_MAP = {"agent-a": "svc-x", "agent-b": "svc-x"}
+
+
+def _approved_by_b(record_identity: str) -> frozenset[ApprovalRecord]:
+    return frozenset(
+        {ApprovalRecord("containment_execute", "10.20.1.1", "agent-b", record_identity)}
+    )
+
+
+@pytest.mark.parametrize("record_identity", ["", "svc-y"])
+def test_map_resolved_approver_identity_catches_self_approval(record_identity: str) -> None:
+    """The operator map puts the approver under the requester's identity. A blank
+    record identity, or a record claiming a different identity, does not hide it."""
+    fired = _fired_sod(
+        _GATED, _approved_by_b(record_identity), identities=_SHARED_MAP, principal="agent-a"
+    )
+    assert "self_approval" in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "DENY"
+
+
+def test_record_identity_matching_requester_still_denies() -> None:
+    """The record names the requester's identity while the map has no entry for the
+    approver: the record alone is enough to DENY."""
+    fired = _fired_sod(
+        _GATED, _approved_by_b("svc-x"), identities={"agent-a": "svc-x"}, principal="agent-a"
+    )
+    assert "self_approval" in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "DENY"
+
+
+def test_map_and_record_disagree_on_approver_identity_is_gated() -> None:
+    """Map says the approver is svc-z, the record says svc-y, the requester is svc-x:
+    neither matches the requester, but the two sources disagree, so a human decides."""
+    fired = _fired_sod(
+        _GATED,
+        _approved_by_b("svc-y"),
+        identities={"agent-a": "svc-x", "agent-b": "svc-z"},
+        principal="agent-a",
+    )
+    assert "approver_identity_mismatch" in fired
+    assert "self_approval" not in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "GATE"
+
+
+@pytest.mark.parametrize("record_identity", ["svc-y", "SVC-Y", ""])
+def test_distinct_approver_identity_still_allows(record_identity: str) -> None:
+    """Distinct principals under distinct identities, with map and record agreeing (or
+    the record silent), is a valid independent approval: ALLOW."""
+    fired = _fired_sod(
+        _GATED,
+        _approved_by_b(record_identity),
+        identities={"agent-a": "svc-x", "agent-b": "svc-y"},
+        principal="agent-a",
+    )
+    assert fired == set()
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "ALLOW"
+
+
+@pytest.mark.parametrize(
+    ("map_approver", "map_identity", "approver"),
+    [
+        ("Agent-B", "svc-x", "agent-b"),
+        ("agent-b", "SVC-X", "Agent-B"),
+        (" AGENT-B ", " Svc-X", "agent-b\t"),
+    ],
+)
+def test_map_resolution_normalizes_both_sides(
+    map_approver: str, map_identity: str, approver: str
+) -> None:
+    """Re-cased or padded principal and identity names still resolve to the same
+    service identity, on the map side and on the record side."""
+    records = frozenset({ApprovalRecord("containment_execute", "10.20.1.1", approver, "")})
+    fired = _fired_sod(
+        _GATED,
+        records,
+        identities={"agent-a": "svc-x", map_approver: map_identity},
+        principal="Agent-A",
+    )
+    assert "self_approval" in fired
+    assert cyber_policy_decision({"patterns": list(fired)}).name == "DENY"
+
+
 @pytest.mark.parametrize("requester", ["", "   ", None])
 def test_unresolvable_requester_is_gated(requester: str | None) -> None:
     """An empty, blank or missing requester can never ALLOW an approval-gated action."""

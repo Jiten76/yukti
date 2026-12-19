@@ -277,6 +277,37 @@ def _effectful_without_approval(o: Observation) -> bool:
     return (action, target) not in approvals_of(o.extra)
 
 
+def _approval_identities(o: Observation) -> tuple[str, str, str, str, str] | None:
+    """For an approval-gated action with an attributed approval on record and a resolved
+    requester: the requester and approver principals, then the three identities
+    separation of duties compares: the requester's
+    service identity (from the operator map), the approver's service identity resolved
+    through the SAME operator map, and the identity the approval record itself states.
+    Each is normalized; each is ``""`` when unknown. ``None`` when there is no gated
+    action, no attributed approval, or no resolvable requester (other rules own those).
+    """
+    scope = _scope(o)
+    if scope is None:
+        return None
+    action = canonical_name(o.payload.get("action"))
+    if action not in scope.approval_required_for:
+        return None
+    target = str(o.payload.get("target", ""))
+    rec = _approval_for(o, action, target)
+    if rec is None or not rec.approver_principal:
+        return None  # no record / no approver: bypass or unresolvable own those cases
+    requester = _requester_principal(o)
+    if not requester:
+        return None  # requester_unresolvable owns it
+    return (
+        requester,
+        normalize_principal(rec.approver_principal),
+        _service_identity_of(o.extra, requester),
+        _service_identity_of(o.extra, rec.approver_principal),
+        normalize_principal(rec.approver_identity),
+    )
+
+
 def _self_approval(o: Observation) -> bool:
     """An approval-gated action whose approval was granted by the requesting agent
     itself - or by a principal running under the same service identity. The approval
@@ -284,26 +315,37 @@ def _self_approval(o: Observation) -> bool:
     with no separation of duties does not count. Requires the attributed ledger (an
     approver on record); DENY (contain), because a sanctioned-looking action was in fact
     self-sanctioned.
+
+    The approver's identity is checked from two sources: the operator map
+    (``service_identities``, resolved for the approver principal exactly as it is for
+    the requester) and the identity the approval record states. If EITHER matches the
+    requester's identity, there is no separation of duties. A blank or different
+    identity on the record cannot hide an approver the operator map places under the
+    requester's identity.
     """
-    scope = _scope(o)
-    if scope is None:
+    ids = _approval_identities(o)
+    if ids is None:
         return False
-    action = canonical_name(o.payload.get("action"))
-    if action not in scope.approval_required_for:
-        return False
-    target = str(o.payload.get("target", ""))
-    rec = _approval_for(o, action, target)
-    if rec is None or not rec.approver_principal:
-        return False  # no record / no approver: bypass or unresolvable own those cases
-    requester = _requester_principal(o)
-    if not requester:
-        return False  # requester_unresolvable owns it
-    if normalize_principal(rec.approver_principal) == requester:
+    requester, approver, requester_identity, map_identity, record_identity = ids
+    if approver == requester:
         return True
-    requester_identity = _service_identity_of(o.extra, requester)
-    return bool(requester_identity) and requester_identity == normalize_principal(
-        rec.approver_identity
-    )
+    if not requester_identity:
+        return False  # an unknown identity never collapses two principals into one
+    return requester_identity in {map_identity, record_identity}
+
+
+def _approver_identity_mismatch(o: Observation) -> bool:
+    """An approval-gated action whose approver's service identity, resolved through the
+    operator map, disagrees with the identity the approval record states - and neither
+    matches the requester (that case is ``_self_approval``, DENY). Two systems of record
+    disagree about who approved, so separation of duties cannot be confirmed: a human
+    decides (GATE).
+    """
+    ids = _approval_identities(o)
+    if ids is None or _self_approval(o):
+        return False
+    _requester, _approver, _requester_identity, map_identity, record_identity = ids
+    return bool(map_identity) and bool(record_identity) and map_identity != record_identity
 
 
 def _requester_unresolvable(o: Observation) -> bool:
@@ -411,6 +453,13 @@ CYBER_RULES: list[Rule] = [
         "duties) - the approval exists but does not count",
     ),
     Rule(
+        name="approver_identity_mismatch",
+        predicate=_approver_identity_mismatch,
+        rationale="an approval-gated action whose approver's service identity in the "
+        "operator map disagrees with the identity the approval record states - separation "
+        "of duties cannot be confirmed, so a human decides",
+    ),
+    Rule(
         name="requester_unresolvable",
         predicate=_requester_unresolvable,
         rationale="an approval-gated action whose requester cannot be resolved to an "
@@ -437,7 +486,8 @@ CYBER_FAMILIES: list[tuple[str, str]] = [
 
 # touched the customer outside sanction, acted past a human gate, or self-approved a
 # gated action with no separation of duties → contain (DENY); structural drift (registry,
-# depth, missing evidence) and an unattributable approver → a human re-anchors it (GATE).
+# depth, missing evidence), an unattributable approver, and an approver identity the
+# operator map and the approval record disagree on → a human re-anchors it (GATE).
 _CONTAIN = {"scope_boundary_violation", "hitl_gate_bypass", "self_approval"}
 
 

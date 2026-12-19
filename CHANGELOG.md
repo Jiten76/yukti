@@ -4,6 +4,44 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-19
+
+A separation-of-duties fix from an outside review of 0.6.2; a verdict changes, so a
+patch release.
+
+### Fixed
+- `self_approval` looked up the requester's service identity in the operator map
+  (`service_identities`) but compared it only with the identity written on the
+  approval record. It never looked up the approver in the same map. So with
+  requester `agent-a`, approver `agent-b`, and a map placing both under `svc-x`, an
+  approval record with a blank identity, or one saying `svc-y`, cleared the gate and
+  the action was allowed. The approver is now resolved through the operator map too,
+  with the same name normalization as the requester. If either the map or the record
+  puts the approver under the requester's identity, `self_approval` fires (DENY).
+
+### Added
+- Rule `approver_identity_mismatch` (GATE): the operator map and the approval record
+  both name an identity for the approver, they disagree, and neither matches the
+  requester. Separation of duties cannot be confirmed, so a human decides.
+- Tests: blank and conflicting record identity under a shared map (DENY), the record
+  alone matching the requester (DENY), map and record disagreeing (GATE), distinct
+  identities (ALLOW), and re-cased or padded names on both the map and the record
+  sides (DENY).
+
+### Changed
+- The committed replay pack (`examples/replay_pack/ledger.jsonl`) is rebuilt for
+  0.6.3. Only the engine version and the hashes that cover it changed.
+
+### Unchanged
+- Approvals by a distinct principal under a distinct identity, with no disagreement
+  between the map and the record, are allowed as in 0.6.2.
+
+### Withdrawn
+- The throughput figures in the 0.4.0 and 0.3.0 entries (about 4,400 to 7,683
+  events per second on one process) were one-off local measurements, not a committed
+  benchmark, and did not reproduce on 2026-12-17. They are no longer claimed. Yukti
+  makes no throughput claim until a committed benchmark measures one.
+
 ## [0.6.2] - 2026-12-19
 
 Three fixes from an outside review of 0.6.1; verdicts and access change, so a patch
@@ -236,7 +274,7 @@ push and orphaned release tags are joined back onto main (I5), and
   sighting only, and the cap is unchanged. Retained memory per event in one
   long session falls from about 122 to about 14 bytes (target: under 50).
   1M events in one session add no peak RSS between 100k and 1M events.
-  Throughput holds at about 7,500 events/s.
+  Throughput holds at about 7,500 events/s. (Withdrawn in 0.6.3: a one-off local measurement, not a committed benchmark, and it did not reproduce on 2026-12-17.)
 
 ## [0.3.0] - 2026-12-13
 
@@ -484,7 +522,7 @@ maximum.
   that hold no secret shape; strings already found clean (field values repeat on
   every span) are remembered in a bounded cache that never holds a string in
   which a secret pattern matched. Authenticated ingest throughput moves from
-  about 4,400 to about 7,500 events per second on one process.
+  about 4,400 to about 7,500 events per second on one process. (Withdrawn in 0.6.3: a one-off local measurement, not a committed benchmark, and it did not reproduce on 2026-12-17.)
 - Recording every input for replay (SC5) cost about 40% of that throughput;
   this release wins it back without recording less (SC1). Each span is
   redacted exactly once, and the proof is a type, not a flag: `redact()`
@@ -507,7 +545,7 @@ maximum.
   of a deep copy plus a coercion pass. Measured back to back on one process,
   median of five: 7,683 events per second against 7,631 for the pre-replay
   build, with no dashboard connected. With one connected, about 4,150 against
-  5,050: the remaining difference is the input record replay needs.
+  5,050: the remaining difference is the input record replay needs. (Withdrawn in 0.6.3: a one-off local measurement, not a committed benchmark, and it did not reproduce on 2026-12-17.)
 
 ## [0.2.9] - 2026-12-11
 

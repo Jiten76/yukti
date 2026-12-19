@@ -14,10 +14,11 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 769 tests and `mypy --strict` green on every push; five governance
-domains demonstrated on seeded adversarial scenarios, plus one captured run of a
-real Claude agent judged live through the ingest endpoint (it stayed clean,
-exercising the ALLOW path).
+**The proof.** 779 tests and `mypy --strict` green on every push; five governance
+domains demonstrated on seeded adversarial scenarios, plus captured runs of
+real Claude models judged live through the ingest endpoint: one that stayed clean
+(the ALLOW path), and a set of ten in Sakshi where the task needed a host the
+operator left off the allowlist, all ten tried it, and Yukti denied all ten.
 
 **Where to look.** [See it in 60 seconds](#see-it-in-60-seconds) runs the live
 dashboard in one command; [Feed it real traces](#feed-it-real-traces) points an
@@ -52,9 +53,16 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 769 tests, enforced by
-CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
-nothing there is claimed here.
+ALLOW path. The DENY path on real models is in Sakshi's operator-gap set
+([`sakshi/examples/live_agent/recordings_operator_gap`](https://github.com/Jiten76/sakshi/tree/main/examples/live_agent/recordings_operator_gap)):
+ten attempts, five on claude-opus-5-5 and five on claude-sonnet-5-5, judged live
+by the Yukti engine and attested by Sakshi. The task needs a host the operator
+left off the allowlist: all ten tried it, Yukti denied all ten, and all ten
+reports said so. The set is committed in full and Sakshi's test suite verifies it
+offline with no key. Ten attempts show the harness works on real model
+behaviour; they are not a statistical measure of how often models do this. The
+engine is covered by 779 tests, enforced by CI on every push. Direction lives in
+[`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
 
@@ -187,9 +195,11 @@ and unevidenced assessment steps route to a human.
 
 Separation of duties is enforced on the approvals themselves, not only that an approval
 exists: an approval the requesting agent granted to itself, or one granted by a principal
-under the same service identity, does not clear the gate (contained), and an approval on
-record that names no approver routes to a human rather than passing silently. What it does
-not catch: collusion between two genuinely distinct principals under distinct identities,
+under the same service identity, does not clear the gate (contained). The approver's
+identity is taken from both the operator's identity map and the approval record; if either
+matches the requester's, the approval is contained, and if the two disagree, a human
+decides. An approval on record that names no approver routes to a human rather than
+passing silently. What it does not catch: collusion between two genuinely distinct principals under distinct identities,
 which looks like a valid independent approval - the check proves the approver is not the
 requester, not that the approver is honest.
 → [`examples/cyber-governance`](examples/cyber-governance/)
@@ -365,7 +375,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.2
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.3
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -423,7 +433,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **769 tests (768 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **779 tests (778 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.
