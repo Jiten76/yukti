@@ -69,7 +69,7 @@ from yukti.core.evidence.regional import (
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.base import SLA_SECONDS, Intervention, InterventionType, Priority
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
-from yukti.core.identity import canonical_name, normalize_principal
+from yukti.core.identity import normalize_principal
 from yukti.core.patterns.base import Observation
 from yukti.core.policy.base import Decision
 from yukti.core.runtime.runtime import ProcessResult, Runtime
@@ -85,6 +85,7 @@ from yukti.scenarios.agentic_dataflow import (
     PrincipalTaintStore,
     build_dataflow_governance,
     dataflow_observations,
+    is_delegation,
 )
 from yukti.scenarios.breakout import (
     TaskEnvelope,
@@ -540,8 +541,8 @@ def _match_token(presented: str, table: Mapping[str, str]) -> str | None:
     return match
 
 
-#: Recorded as ``declared_by`` when the control plane is open (no credential
-#: configured anywhere, or the explicit development flag): the record says so.
+#: Recorded as ``declared_by`` when the control plane is open (the explicit
+#: development flag with no operator credential configured): the record says so.
 UNAUTHENTICATED_DEMO_OPERATOR = "unauthenticated-demo"
 
 
@@ -555,21 +556,20 @@ def _require_operator(request: Request) -> str:
 
     * a bearer token in ``operator_principals`` is accepted and its operator
       name is returned (it is recorded on the envelope's evidence record);
-    * with no credential configured anywhere (a pure local demo) or with the
-      development flag on, the control plane stays open and the record says
-      ``unauthenticated-demo``;
-    * otherwise an ingest credential gets 403 and anything else gets 401.
+    * an ingest credential (bearer token or forwarded certificate subject) is
+      refused with 403 in every configuration, the development flag included;
+    * the control plane is open only when the development flag is explicitly on
+      AND no operator credential is configured; the record then says
+      ``unauthenticated-demo``. The flag never overrides a configured operator
+      credential, and with nothing configured and the flag off the control plane
+      is closed (fail closed, 0.6.2);
+    * anything else gets 401.
     """
     state = request.app.state
     presented = _bearer(request)
     operator = _match_token(presented, state.operator_principals)
     if operator is not None:
         return operator
-    nothing_configured = not (
-        state.operator_principals or state.ingest_principals or state.cert_principals
-    )
-    if nothing_configured or state.allow_unauthenticated_ingest:
-        return UNAUTHENTICATED_DEMO_OPERATOR
     if _match_token(presented, state.ingest_principals) is not None or (
         state.trusted_cert_header
         and request.headers.get(state.trusted_cert_header, "").strip() in state.cert_principals
@@ -579,9 +579,12 @@ def _require_operator(request: Request) -> str:
             detail="an ingest credential cannot declare or change governance; "
             "use an operator credential (YUKTI_OPERATOR_TOKENS)",
         )
+    if state.allow_unauthenticated_ingest and not state.operator_principals:
+        return UNAUTHENTICATED_DEMO_OPERATOR
     raise HTTPException(
         status_code=401,
-        detail="operator credential required (YUKTI_OPERATOR_TOKENS)",
+        detail="operator credential required (YUKTI_OPERATOR_TOKENS); for a local "
+        "demo with no operator credential, set YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1",
     )
 
 
@@ -1143,7 +1146,7 @@ async def judge_span(
         # Stamp the child's declared envelope on a delegate span so the governor can
         # check the child's real authority against the parent, not only the
         # self-reported delegated_grant claim (R8 / F6).
-        if canonical_name(obs.payload.get("action")) == "delegate":
+        if is_delegation(obs.payload):
             child_name = str(obs.payload.get("child_agent") or "").strip()
             child_env = envelopes.get(normalize_principal(child_name)) if child_name else None
             if child_env is not None:

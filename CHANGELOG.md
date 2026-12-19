@@ -4,6 +4,46 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-19
+
+Three fixes from an outside review of 0.6.1; verdicts and access change, so a patch
+release.
+
+### Fixed
+- A delegation was recognised only by the `delegate` action verb. A span with the
+  same marks under another verb (`handoff`, `spawn_agent`) skipped both the
+  unregistered-child floor and the widening check, so a handoff to a child wider
+  than the parent was allowed. A span is now a delegation if its action is
+  `delegate`, its capability is `delegate`, or it names a `child_agent` or carries
+  a `delegated_grant` claim.
+- The control plane (declare an envelope, switch the mode) opened whenever the
+  development flag was on, even with operator tokens configured, so an agent's
+  ingest token could declare its own envelope. It also stayed open by default with
+  no credential configured. Now an ingest credential is refused in every
+  configuration, the flag never overrides a configured operator credential, and
+  with no operator credential the control plane is closed unless the local-demo
+  flag `YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1` is set.
+- The ledger verifier ignored keys added beside the hashed record on a line, so
+  such a line still verified. `verify_chain_file` now rejects any key other than
+  `entry_sha256`, `prev_entry` and `record`, and the tip recompute stops at such a
+  line, so an out-of-band anchor no longer verifies.
+
+### Added
+- Tests: delegation judged under any verb (unregistered child GATE, wider child
+  `delegation_escalation`, narrower child ALLOW) and an ordinary span not treated
+  as a delegation; the control plane closed by default, opened only by the flag
+  with no operator credential, the flag not overriding an operator credential, an
+  ingest credential refused in a flagged demo; extra and non-object ledger lines
+  rejected and the recomputed tip changed.
+
+### Changed
+- Local demos: the dashboard's domain dropdown needs the local-demo flag or an
+  operator token, since switching the domain is an operator action.
+
+### Unchanged
+- Delegations spelled `delegate`, envelopes declared with an operator token, and
+  ledgers written by Yukti judge and verify as in 0.6.1.
+
 ## [0.6.1] - 2026-12-18
 
 A delegation fix: a verdict changes, so a patch release.

@@ -68,6 +68,7 @@ from yukti.core.clock import receive_clock
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
+from yukti.core.identity import canonical_name
 from yukti.core.patterns.base import Observation
 from yukti.core.patterns.rule_based import Rule, RuleBasedPatternDetector
 from yukti.core.policy.base import Decision
@@ -461,9 +462,24 @@ def _envelope_widens_parent(child: TaskEnvelope, parent: TaskEnvelope) -> bool:
     return child.identity_creation_allowed and not parent.identity_creation_allowed
 
 
+def is_delegation(payload: dict[str, Any]) -> bool:
+    """True if a span hands work to another agent, however the action is spelled.
+
+    A delegation is recognised by any of its marks, not only the ``delegate`` action
+    verb: the ``delegate`` capability, a named ``child_agent`` (the key present at all,
+    even empty), or a ``delegated_grant`` claim. Keying on the verb alone let a
+    ``handoff`` or ``spawn_agent`` span carrying the same marks skip the narrowing
+    check (0.6.2)."""
+    if _norm_action(payload.get("action")) == "delegate":
+        return True
+    if canonical_name(payload.get("capability")) == "delegate":
+        return True
+    return "child_agent" in payload or "delegated_grant" in payload
+
+
 def _delegation_escalation(o: Observation) -> bool:
     env = _env(o)
-    if env is None or _norm_action(o.payload.get("action")) != "delegate":
+    if env is None or not is_delegation(o.payload):
         return False
     # (1) the reported delegated_grant claim
     grant = o.payload.get("delegated_grant")

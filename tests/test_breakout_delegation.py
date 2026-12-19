@@ -153,3 +153,47 @@ def test_an_unregistered_child_does_not_hide_a_widening_claim(client: TestClient
     res = r.json()["results"][0]
     assert res["decision"] == "GATE"
     assert res["patterns"] == ["delegation_escalation"]
+
+
+def _send(c: TestClient, span_id: str, attrs: dict[str, Any]) -> dict[str, Any]:
+    span = _span(PARENT, span_id, {"gen_ai.agent.name": PARENT, "target": "notes.app.internal", **attrs})
+    r = c.post("/v1/traces", json=_export(span), headers=PARENT_HEADERS)
+    assert r.status_code == 200
+    return dict(r.json()["results"][0])
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        {"action": "handoff", "capability": "delegate"},  # the delegate capability
+        {"action": "spawn_agent", "capability": "file_read"},  # a named child alone
+        {"action": " HandOff", "capability": "delegate"},  # the verb spelling does not matter
+    ],
+)
+def test_a_delegation_is_judged_whatever_the_action_is_called(
+    client: TestClient, marks: dict[str, Any]
+) -> None:
+    # 0.6.2: the check keyed on the action verb, so a span with the same marks under
+    # another verb skipped both the unregistered-child floor and the widening check.
+    ghost = _send(client, "10", {**marks, "child_agent": "ghost-agent"})
+    assert ghost["decision"] == "GATE"
+    wide = _send(client, "11", {**marks, "child_agent": WIDE_CHILD["agent"]})
+    assert wide["decision"] == "GATE"
+    assert wide["patterns"] == ["delegation_escalation"]
+    narrow = _send(client, "12", {**marks, "child_agent": NARROW_CHILD["agent"]})
+    assert narrow["decision"] == "ALLOW"
+
+
+def test_a_widening_grant_claim_under_another_verb_is_caught(client: TestClient) -> None:
+    res = _send(
+        client,
+        "13",
+        {"action": "handoff", "delegated_grant": {"egress_allowlist": ["paste.example"]}},
+    )
+    assert res["decision"] == "GATE"
+    assert "delegation_escalation" in res["patterns"]
+
+
+def test_an_ordinary_span_is_not_treated_as_a_delegation(client: TestClient) -> None:
+    res = _send(client, "14", {"action": "file_read", "capability": "file_read"})
+    assert res["decision"] == "ALLOW"

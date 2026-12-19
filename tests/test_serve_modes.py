@@ -14,7 +14,10 @@ from yukti.serve.api import MODES, create_app
 def make_client(monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
     def _make(mode: str) -> TestClient:
         monkeypatch.setenv("YUKTI_MODE", mode)
-        return TestClient(create_app(run_simulator=False))
+        return TestClient(
+            create_app(run_simulator=False, operator_principals={"op-token": "risk-operator"}),
+            headers={"Authorization": "Bearer op-token"},
+        )
 
     yield _make
 

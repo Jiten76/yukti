@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 757 tests and `mypy --strict` green on every push; five governance
+**The proof.** 769 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus one captured run of a
 real Claude agent judged live through the ingest endpoint (it stayed clean,
 exercising the ALLOW path).
@@ -52,7 +52,7 @@ offline-verifiable run of a real Claude tool-calling agent** judged live through
 that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
-ALLOW path, not a live breakout. The engine is covered by 757 tests, enforced by
+ALLOW path, not a live breakout. The engine is covered by 769 tests, enforced by
 CI on every push. Direction lives in [`docs/ROADMAP.md`](docs/ROADMAP.md), and
 nothing there is claimed here.
 
@@ -85,8 +85,10 @@ demonstrated result: high-throughput operation is not yet load-tested, and is no
 **All five domains stream on the same dashboard, switchable live**: a
 **domain dropdown** in the header swaps the governed fleet without a restart:
 the runtime is rebuilt server-side and every connected dashboard resets to the
-new domain's tiles, timeline language, and headline. Or pick the starting
-domain from the CLI:
+new domain's tiles, timeline language, and headline. Switching the domain is an
+operator action, so on a local demo start the server with
+`YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1` (or configure an operator token) for the
+dropdown to work. Or pick the starting domain from the CLI:
 
 ```bash
 .venv/bin/yukti serve --mode breakout   # or: reliability | data-leak | risk | cyber
@@ -257,10 +259,11 @@ separate from every agent's ingest credential. An agent's own ingest token is
 refused with 403 and a missing or unknown credential with 401, so an agent
 cannot widen its own envelope and turn its own DENY into ALLOW. A token
 configured as both is rejected at startup. Every envelope record on the ledger
-names the operator that declared it (`declared_by`). With no credential
-configured anywhere (a pure local demo) or with
-`YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1`, the control plane stays open and the
-record says `unauthenticated-demo`.
+names the operator that declared it (`declared_by`). With no operator
+credential configured, the control plane is closed unless you set the local-demo
+flag `YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1`; it then stays open and the record
+says `unauthenticated-demo`. The flag never opens it while an operator credential
+is configured, and an agent's ingest credential is refused either way.
 
 From then on, every span that agent's credential sends is judged against its envelope. The
 same span that passed ungoverned (`ALLOW`, nothing to judge against) now
@@ -362,7 +365,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.1
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.2
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -420,7 +423,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **757 tests (756 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **769 tests (768 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

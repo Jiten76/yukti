@@ -140,15 +140,65 @@ def test_operator_tokens_from_environment(monkeypatch: pytest.MonkeyPatch) -> No
     assert app.state.operator_principals == {"env-op-token": "risk-operator"}
 
 
-def test_pure_local_demo_stays_open_and_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_with_nothing_configured_the_control_plane_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 0.6.2: with no credential configured anywhere the control plane used to stay
+    # open by default. It now fails closed; a local demo opts in with the flag.
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    monkeypatch.delenv("YUKTI_INGEST_TOKENS", raising=False)
-    monkeypatch.delenv("YUKTI_OPERATOR_TOKENS", raising=False)
+    for name in ("YUKTI_INGEST_TOKENS", "YUKTI_OPERATOR_TOKENS", "YUKTI_ALLOW_UNAUTHENTICATED_INGEST"):
+        monkeypatch.delenv(name, raising=False)
     with TestClient(create_app(run_simulator=False)) as client:
+        assert client.post("/v1/envelopes", json=ENVELOPE).status_code == 401
+        assert client.post("/api/mode", json={"mode": "breakout"}).status_code == 401
+
+
+def test_a_local_demo_opens_the_control_plane_only_with_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YUKTI_MODE", "dataflow")
+    monkeypatch.delenv("YUKTI_OPERATOR_TOKENS", raising=False)
+    with TestClient(create_app(run_simulator=False, allow_unauthenticated_ingest=True)) as client:
         resp = client.post("/v1/envelopes", json=ENVELOPE)
         assert resp.status_code == 200
         assert resp.json()["declared_by"] == UNAUTHENTICATED_DEMO_OPERATOR
         assert client.post("/api/mode", json={"mode": "breakout"}).status_code == 200
+
+
+def test_the_flag_never_overrides_a_configured_operator_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 0.6.2 (outside review): with operator tokens set, turning the development
+    # flag on opened the control plane, and an agent's ingest token could then
+    # declare its own envelope.
+    monkeypatch.setenv("YUKTI_MODE", "dataflow")
+    app = create_app(
+        run_simulator=False,
+        ingest_principals={AGENT_TOKEN: AGENT},
+        operator_principals={OPERATOR_TOKEN: "risk-operator"},
+        allow_unauthenticated_ingest=True,
+    )
+    with TestClient(app) as client:
+        assert client.post("/v1/envelopes", json=WIDENED, headers=AGENT_HEADERS).status_code == 403
+        assert client.post("/api/mode", json={"mode": "breakout"}, headers=AGENT_HEADERS).status_code == 403
+        assert client.post("/v1/envelopes", json=WIDENED).status_code == 401
+        ok = client.post("/v1/envelopes", json=ENVELOPE, headers=OPERATOR_HEADERS)
+        assert ok.status_code == 200
+        assert ok.json()["declared_by"] == "risk-operator"
+
+
+def test_an_ingest_credential_is_refused_even_in_a_flagged_demo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YUKTI_MODE", "dataflow")
+    monkeypatch.delenv("YUKTI_OPERATOR_TOKENS", raising=False)
+    app = create_app(
+        run_simulator=False,
+        ingest_principals={AGENT_TOKEN: AGENT},
+        allow_unauthenticated_ingest=True,
+    )
+    with TestClient(app) as client:
+        assert client.post("/v1/envelopes", json=WIDENED, headers=AGENT_HEADERS).status_code == 403
 
 
 def test_development_flag_opens_the_control_plane_and_says_so(

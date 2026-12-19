@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from yukti.cli.__main__ import app as cli_app
 from yukti.core.evidence.base import EvidenceRecord, EvidenceTier
-from yukti.core.evidence.chain_file import ChainFileEvidenceStore, verify_chain_file
+from yukti.core.evidence.chain_file import ChainFileEvidenceStore, tip_of, verify_chain_file
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 
 
@@ -97,6 +97,32 @@ def test_deleted_line_breaks_the_chain(tmp_path: Path) -> None:
     path.write_text("\n".join(lines) + "\n")
     _, problems = verify_chain_file(path)
     assert any("chain broken" in p for p in problems)
+
+
+@pytest.mark.parametrize("line_no", [0, 2, 4])
+def test_an_extra_key_beside_the_record_is_rejected(tmp_path: Path, line_no: int) -> None:
+    # 0.6.2 (outside review): the entry hash covers prev_entry and record only, so a
+    # key added beside them rode along unverified and the chain still verified.
+    path = tmp_path / "evidence.chain"
+    _write_all(ChainFileEvidenceStore(path))
+    intact_tip = tip_of(path)
+    lines = path.read_text().splitlines()
+    entry = json.loads(lines[line_no])
+    entry["_tampered"] = True
+    lines[line_no] = json.dumps(entry, sort_keys=True)
+    path.write_text("\n".join(lines) + "\n")
+    _, problems = verify_chain_file(path)
+    assert any(f"line {line_no + 1}" in p and "unexpected key" in p for p in problems)
+    assert tip_of(path) != intact_tip  # so an out-of-band anchor no longer verifies
+
+
+def test_a_non_object_line_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "evidence.chain"
+    _write_all(ChainFileEvidenceStore(path))
+    with path.open("a") as fh:
+        fh.write("[1, 2, 3]\n")
+    _, problems = verify_chain_file(path)
+    assert any("line 6" in p for p in problems)
 
 
 def test_cli_verify_evidence(tmp_path: Path) -> None:

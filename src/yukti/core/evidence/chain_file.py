@@ -280,6 +280,20 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         return sha
 
 
+#: The only keys a ledger line carries. A line with any other key is not a ledger
+#: line: the entry hash covers ``prev_entry`` and ``record`` only, so an extra key
+#: would ride along unverified (0.6.2, outside review). Verifiers reject it.
+LEDGER_LINE_KEYS = frozenset({"entry_sha256", "prev_entry", "record"})
+
+
+def _check_line_keys(entry: object) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError("a ledger line must be a JSON object")
+    extra = set(entry) - LEDGER_LINE_KEYS
+    if extra:
+        raise ValueError(f"unexpected key(s) {sorted(extra)} beside the hashed record")
+
+
 def verify_chain_file(path: str | Path, region: str | None = None) -> tuple[int, list[str]]:
     """Walk a chain file and check both integrity properties.
 
@@ -304,6 +318,7 @@ def verify_chain_file(path: str | Path, region: str | None = None) -> tuple[int,
                 continue
             try:
                 entry = json.loads(line)
+                _check_line_keys(entry)
                 doc = entry["record"]
                 claimed_entry = str(entry["entry_sha256"])
                 claimed_prev = str(entry["prev_entry"])
@@ -350,7 +365,9 @@ def tip_of(path: str | Path, region: str | None = None) -> str:
             if not line.strip():
                 continue
             try:
-                doc = json.loads(line)["record"]
+                entry = json.loads(line)
+                _check_line_keys(entry)
+                doc = entry["record"]
             except (KeyError, ValueError):
                 break
             prev = _entry_sha(doc, prev)
