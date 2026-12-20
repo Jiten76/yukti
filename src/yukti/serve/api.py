@@ -974,6 +974,55 @@ _SELF_KEYS = frozenset({
 })
 
 
+#: How deep :func:`_nested_strings` follows dicts, lists and JSON held in strings, and
+#: the longest string it will try to parse as JSON. A payload nested past the bound is
+#: not passed as clean: it is treated as an unverifiable delegation and GATEd.
+_SCAN_MAX_DEPTH = 32
+_SCAN_MAX_JSON_CHARS = 65_536
+_TOO_DEEP = "<payload nested too deep to scan for agent names>"
+
+
+def _nested_strings(value: Any, depth: int = 0) -> tuple[list[str], bool]:
+    """Every string in ``value``: dict keys and values, list items, and the contents
+    of a string that holds a JSON object or array, at any depth up to the bound.
+
+    Returns ``(strings, too_deep)``. Only whole strings are returned, never words
+    inside them, so an agent name mentioned in prose is not read as addressing it.
+    """
+    if depth > _SCAN_MAX_DEPTH:
+        return [], True
+    if isinstance(value, dict):
+        out: list[str] = []
+        deep = False
+        for k, v in value.items():
+            if isinstance(k, str):
+                out.append(k)
+            s, d = _nested_strings(v, depth + 1)
+            out += s
+            deep = deep or d
+        return out, deep
+    if isinstance(value, (list, tuple)):
+        out = []
+        deep = False
+        for v in value:
+            s, d = _nested_strings(v, depth + 1)
+            out += s
+            deep = deep or d
+        return out, deep
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "[") and len(text) <= _SCAN_MAX_JSON_CHARS:
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return [value], False
+            if isinstance(parsed, (dict, list)):
+                s, d = _nested_strings(parsed, depth + 1)
+                return [value, *s], d
+        return [value], False
+    return [], False
+
+
 def invoked_agents(payload: dict[str, Any]) -> list[str]:
     """The agent(s) an OTel ``invoke_agent`` / ``create_agent`` span names as invoked."""
     if canonical_name(payload.get("action")) not in AGENT_OPERATIONS:
@@ -993,7 +1042,8 @@ def delegation_targets(
     Returns ``(is_delegation, registered, unresolved)``. A span is a delegation if it
     carries any of :func:`is_delegation`'s marks, if it is an OTel agent operation that
     names an agent other than the acting one, or if any of its other fields holds the
-    exact name of another registered agent: naming a registered agent is addressing it,
+    exact name of another registered agent, at any depth (nested dicts and lists, and
+    JSON held in a string): naming a registered agent is addressing it,
     however the key or verb is spelled. ``registered`` lists the named agents that have
     an operator envelope; ``unresolved`` lists explicitly named children that do not,
     so their authority cannot be shown to narrow.
@@ -1011,11 +1061,14 @@ def delegation_targets(
     invoked = invoked_agents(payload)
     self_run = bool(invoked) and normalize_principal(payload.get("gen_ai.agent.name")) == me
     scanned: list[str] = []
+    too_deep = False
     for key, value in payload.items():
         if key in _SELF_KEYS:
             continue
-        for v in value if isinstance(value, list) else [value]:
-            if isinstance(v, str) and normalize_principal(v) in envelopes and normalize_principal(v) != me:
+        strings, deep = _nested_strings(value)
+        too_deep = too_deep or deep
+        for v in strings:
+            if normalize_principal(v) in envelopes and normalize_principal(v) != me:
                 scanned.append(v)
     others = [v for v in invoked if normalize_principal(v) != me]
     candidates = explicit + others + scanned
@@ -1027,7 +1080,10 @@ def delegation_targets(
     invoked_open = bool(others) and not self_run
     if invoked_open and not any(normalize_principal(v) in envelopes for v in others):
         unresolved += others
-    is_deleg = is_delegation(payload) or bool(registered) or invoked_open
+    if too_deep:
+        # a payload nested past the scan bound cannot be shown to name no agent
+        unresolved.append(_TOO_DEEP)
+    is_deleg = is_delegation(payload) or bool(registered) or invoked_open or too_deep
     return is_deleg, registered, unresolved
 
 

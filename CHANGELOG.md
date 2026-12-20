@@ -4,6 +4,30 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-20
+
+A delegation fix from a follow-up probe of 0.6.4, and a committed throughput benchmark.
+A verdict changes, so a patch release.
+
+### Fixed
+- A registered agent's name was read as addressing that agent only when it was a whole
+  top-level value of the span. Written one level down (`{"args": {"to": ...}}`, a list
+  of objects, a key of a nested object, or JSON held in a string), a hand-off to a child
+  wider than the parent came out ALLOW. The scan now follows nested objects, lists, and
+  JSON in strings to a depth of 32, and still matches whole strings only, so a name
+  mentioned in a sentence is not a hand-off. A payload nested past the bound is treated
+  as a delegation that cannot be shown to narrow and is GATEd, not passed.
+  `tests/test_delegation_spellings.py` covers each shape; the five wide-child shapes and
+  the bound fail on 0.6.4.
+
+### Added
+- A committed ingest throughput benchmark, `benchmarks/bench_ingest.py`. It drives the
+  real server over HTTP with authenticated spans and records no figure unless every
+  span comes back with its expected decision. Result files from 2026-12-20 are under
+  `benchmarks/results/` and summarized, with their limits, in `docs/benchmark.md`.
+  `tests/test_bench_ingest.py` fails if that page quotes a figure no committed result
+  file holds.
+
 ## [0.6.4] - 2026-12-20
 
 A delegation fix from an outside probe of 0.6.3; a verdict changes, so a patch release.

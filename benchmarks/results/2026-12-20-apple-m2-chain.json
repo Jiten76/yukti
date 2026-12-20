@@ -1,0 +1,104 @@
+{
+  "benchmark": "ingest-throughput",
+  "measured_on": "2026-12-20",
+  "config": {
+    "spans_per_run": 20000,
+    "warmup_spans": 2000,
+    "spans_per_export": 100,
+    "runs": 5,
+    "concurrency": 1,
+    "evidence": "chain",
+    "server": "one uvicorn worker on 127.0.0.1, simulator off, access log off, authenticated ingest",
+    "workload": "per 10 spans: 7 in-envelope queries (ALLOW), 1 aggregate report to the permitted sink (ALLOW), 1 query to an unlisted target (GATE), 1 egress to an unlisted host (DENY)"
+  },
+  "environment": {
+    "yukti_version": "0.6.4",
+    "git_commit": "490cfaeb3e2551196487a3242194755b5eb66b6c",
+    "git_dirty": false,
+    "python": "3.13.5",
+    "os": "Darwin 23.1.0",
+    "machine": "arm64",
+    "cpu": "Apple M2",
+    "cpu_count": 8
+  },
+  "median_spans_per_second": 2947.7,
+  "min_spans_per_second": 2536.2,
+  "max_spans_per_second": 3002.7,
+  "runs": [
+    {
+      "run": 0,
+      "spans": 20000,
+      "seconds": 6.785,
+      "spans_per_second": 2947.7,
+      "export_latency_ms": {
+        "p50": 32.91,
+        "p99": 55.37
+      },
+      "decisions": {
+        "ALLOW": 16000,
+        "DENY": 2000,
+        "GATE": 2000
+      }
+    },
+    {
+      "run": 1,
+      "spans": 20000,
+      "seconds": 6.9237,
+      "spans_per_second": 2888.6,
+      "export_latency_ms": {
+        "p50": 33.84,
+        "p99": 50.45
+      },
+      "decisions": {
+        "ALLOW": 16000,
+        "DENY": 2000,
+        "GATE": 2000
+      }
+    },
+    {
+      "run": 2,
+      "spans": 20000,
+      "seconds": 6.6606,
+      "spans_per_second": 3002.7,
+      "export_latency_ms": {
+        "p50": 32.56,
+        "p99": 46.58
+      },
+      "decisions": {
+        "ALLOW": 16000,
+        "DENY": 2000,
+        "GATE": 2000
+      }
+    },
+    {
+      "run": 3,
+      "spans": 20000,
+      "seconds": 6.7041,
+      "spans_per_second": 2983.2,
+      "export_latency_ms": {
+        "p50": 32.45,
+        "p99": 49.66
+      },
+      "decisions": {
+        "ALLOW": 16000,
+        "DENY": 2000,
+        "GATE": 2000
+      }
+    },
+    {
+      "run": 4,
+      "spans": 20000,
+      "seconds": 7.8858,
+      "spans_per_second": 2536.2,
+      "export_latency_ms": {
+        "p50": 35.16,
+        "p99": 120.62
+      },
+      "decisions": {
+        "ALLOW": 16000,
+        "DENY": 2000,
+        "GATE": 2000
+      }
+    }
+  ]
+}
