@@ -4,6 +4,34 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-20
+
+A delegation fix from an outside probe of 0.6.3; a verdict changes, so a patch release.
+
+### Fixed
+- Delegation written the OpenTelemetry GenAI way was not judged as delegation. On a
+  span with `gen_ai.operation.name` = `invoke_agent` or `create_agent`, the convention
+  puts the invoked agent in `gen_ai.agent.id` / `gen_ai.agent.name`. Yukti read
+  `gen_ai.agent.name` as the acting agent, so a hand-off to a child wider than the
+  parent either came out ALLOW (child in `gen_ai.agent.id`) or GATE only as an
+  identity mismatch that fired on a narrow child too. A child named under an unlisted
+  key (`target_agent` with verb `subagent`) also came out ALLOW. The serve path now
+  resolves the children of a span from the delegation marks, from OTel agent
+  operations, and from any field holding the exact name of another registered agent,
+  and checks each child's envelope against the parent. An agent operation naming the
+  acting agent itself is its own run span, not a hand-off. Found by an outside probe;
+  11 tests added (`tests/test_delegation_spellings.py`).
+
+### Documentation
+- `docs/agent-mesh-assurance.md` corrected against Agent Mesh's docs at v0.4.0: DPoP is
+  not implemented on the external `/mcp` and `/ingress/*` hops in that release (the
+  read had said optional, and advised enabling it). The external-hop paragraph,
+  scorecard row and suggestion are corrected and a dated Corrections section added.
+  No engine change.
+- `scripts/check_agent_mesh_quotes.py` re-checks every quotation in that doc against
+  the docs source at the named release, and that the release is still the latest; a
+  weekly workflow runs it.
+
 ## [0.6.3] - 2026-12-19
 
 A separation-of-duties fix from an outside review of 0.6.2; a verdict changes, so a

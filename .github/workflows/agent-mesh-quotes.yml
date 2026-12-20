@@ -1,0 +1,26 @@
+# Re-checks docs/agent-mesh-assurance.md against Agent Mesh's docs source: every
+# quotation at the release the doc names, and that the release is still GitHub's
+# latest. Weekly, not on push, because it depends on another project's repository:
+# a failure means Agent Mesh moved and the doc needs re-reading, not that Yukti broke.
+name: agent-mesh-quotes
+
+on:
+  schedule:
+    - cron: "47 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quotes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check Agent Mesh quotations
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/check_agent_mesh_quotes.py

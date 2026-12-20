@@ -69,7 +69,7 @@ from yukti.core.evidence.regional import (
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.base import SLA_SECONDS, Intervention, InterventionType, Priority
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
-from yukti.core.identity import normalize_principal
+from yukti.core.identity import canonical_name, normalize_principal
 from yukti.core.patterns.base import Observation
 from yukti.core.policy.base import Decision
 from yukti.core.runtime.runtime import ProcessResult, Runtime
@@ -958,6 +958,79 @@ async def _record_session_finding(
     )
 
 
+#: OpenTelemetry GenAI operations whose ``gen_ai.agent.name`` and ``gen_ai.agent.id``
+#: name the INVOKED agent, not the one acting (semantic-conventions-genai: spans
+#: ``gen_ai.invoke_agent.internal``, ``gen_ai.client.invoke_agent`` and
+#: ``gen_ai.create_agent.client``; ``gen_ai.agent.id`` is "the stable unique identifier
+#: of the invoked GenAI agent").
+AGENT_OPERATIONS = frozenset({"invoke_agent", "create_agent"})
+
+#: Payload keys that carry the span's own identity or bookkeeping, never the agent it
+#: addresses. Every other top-level value is scanned for a registered agent's name.
+_SELF_KEYS = frozenset({
+    "agent", "claimed_agent", "authenticated_principal", "service", "service.name",
+    "gen_ai.agent.name", "gen_ai.agent.id", "span_name", "span_id", "otel_trace_id",
+    "action", "action_raw", "child_agent",
+})
+
+
+def invoked_agents(payload: dict[str, Any]) -> list[str]:
+    """The agent(s) an OTel ``invoke_agent`` / ``create_agent`` span names as invoked."""
+    if canonical_name(payload.get("action")) not in AGENT_OPERATIONS:
+        return []
+    return [
+        str(v)
+        for v in (payload.get("gen_ai.agent.id"), payload.get("gen_ai.agent.name"))
+        if canonical_name(v)
+    ]
+
+
+def delegation_targets(
+    payload: dict[str, Any], acting: str | None, envelopes: dict[str, TaskEnvelope]
+) -> tuple[bool, list[str], list[str]]:
+    """Whether a span hands work to another agent, and to whom.
+
+    Returns ``(is_delegation, registered, unresolved)``. A span is a delegation if it
+    carries any of :func:`is_delegation`'s marks, if it is an OTel agent operation that
+    names an agent other than the acting one, or if any of its other fields holds the
+    exact name of another registered agent: naming a registered agent is addressing it,
+    however the key or verb is spelled. ``registered`` lists the named agents that have
+    an operator envelope; ``unresolved`` lists explicitly named children that do not,
+    so their authority cannot be shown to narrow.
+
+    An agent operation whose ``gen_ai.agent.name`` is the acting agent itself is that
+    agent's own run span, not a hand-off.
+    """
+    me = normalize_principal(acting) if acting else ""
+    explicit: list[str] = []
+    child = payload.get("child_agent")
+    if isinstance(child, list):
+        explicit += [str(v) for v in child]
+    elif child is not None:
+        explicit.append(str(child))
+    invoked = invoked_agents(payload)
+    self_run = bool(invoked) and normalize_principal(payload.get("gen_ai.agent.name")) == me
+    scanned: list[str] = []
+    for key, value in payload.items():
+        if key in _SELF_KEYS:
+            continue
+        for v in value if isinstance(value, list) else [value]:
+            if isinstance(v, str) and normalize_principal(v) in envelopes and normalize_principal(v) != me:
+                scanned.append(v)
+    others = [v for v in invoked if normalize_principal(v) != me]
+    candidates = explicit + others + scanned
+    registered: list[str] = []
+    for name in candidates:
+        if normalize_principal(name) in envelopes and name not in registered:
+            registered.append(name)
+    unresolved = [n for n in explicit if normalize_principal(n) not in envelopes]
+    invoked_open = bool(others) and not self_run
+    if invoked_open and not any(normalize_principal(v) in envelopes for v in others):
+        unresolved += others
+    is_deleg = is_delegation(payload) or bool(registered) or invoked_open
+    return is_deleg, registered, unresolved
+
+
 async def judge_span(
     state: Any,
     raw: Observation,
@@ -1020,7 +1093,15 @@ async def judge_span(
             # the actor's telemetry cannot write.
             extra={**obs.extra, "authenticated_principal": principal},
         )
-        if claimed and normalize_principal(claimed) != normalize_principal(principal):
+        # On an OTel agent operation, gen_ai.agent.name (mapped to the claimed agent)
+        # names the agent being invoked, so it differing from the principal is the
+        # delegation itself, judged below, not an identity mismatch.
+        invoked_names = {normalize_principal(v) for v in invoked_agents(obs.payload)}
+        if (
+            claimed
+            and normalize_principal(claimed) != normalize_principal(principal)
+            and normalize_principal(claimed) not in invoked_names
+        ):
             floor = Decision.GATE
             floor_rationale = f"identity_mismatch: claimed {claimed!r}, authenticated {principal!r}"
     else:
@@ -1143,21 +1224,25 @@ async def judge_span(
             floor_rationale = f"{floor_rationale}; {contract_note}" if floor_rationale else contract_note
     if env is not None:
         extra = {**obs.extra, "task_envelope": env}
-        # Stamp the child's declared envelope on a delegate span so the governor can
-        # check the child's real authority against the parent, not only the
-        # self-reported delegated_grant claim (R8 / F6).
-        if is_delegation(obs.payload):
-            child_name = str(obs.payload.get("child_agent") or "").strip()
-            child_env = envelopes.get(normalize_principal(child_name)) if child_name else None
-            if child_env is not None:
-                extra["child_envelope"] = child_env
-            else:
-                # No operator-declared envelope for the child (or no child named): its
-                # authority is unknown, so narrowing cannot be shown. That is routed to a
-                # human (GATE), never a silent ALLOW. The content is still judged, so a
-                # widening grant claim keeps its own pattern.
+        # Stamp the declared envelope of every agent the span hands work to, so the
+        # governor checks each child's real authority against the parent, not only the
+        # self-reported delegated_grant claim (R8 / F6). A child is found however the
+        # hand-off is spelled: the delegation marks, an OTel agent operation, or any
+        # field naming another registered agent.
+        deleg, children, unresolved = delegation_targets(obs.payload, bind_key, envelopes)
+        if deleg:
+            extra["delegation"] = True
+            child_envs = tuple(envelopes[normalize_principal(c)] for c in children)
+            if child_envs:
+                extra["child_envelopes"] = child_envs
+                extra["child_envelope"] = child_envs[0]
+            if unresolved or not child_envs:
+                # No operator-declared envelope for a named child (or no child named):
+                # its authority is unknown, so narrowing cannot be shown. That is routed
+                # to a human (GATE), never a silent ALLOW. The content is still judged,
+                # so a widening grant claim keeps its own pattern.
                 floor = Decision.GATE
-                who = repr(child_name) if child_name else "(no child named)"
+                who = ", ".join(repr(n.strip()) for n in unresolved) if unresolved else "(no child named)"
                 note = (
                     f"delegation_unverifiable: child agent {who} has no registered "
                     "envelope, so the delegation cannot be shown to narrow"

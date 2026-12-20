@@ -479,7 +479,10 @@ def is_delegation(payload: dict[str, Any]) -> bool:
 
 def _delegation_escalation(o: Observation) -> bool:
     env = _env(o)
-    if env is None or not is_delegation(o.payload):
+    # The serve path marks a span it resolved as a hand-off (an OTel agent operation, or
+    # a field naming another registered agent) on the operator channel, which the
+    # actor's telemetry cannot write.
+    if env is None or not (is_delegation(o.payload) or o.extra.get("delegation") is True):
         return False
     # (1) the reported delegated_grant claim
     grant = o.payload.get("delegated_grant")
@@ -506,8 +509,13 @@ def _delegation_escalation(o: Observation) -> bool:
     # (2) the child's actual declared envelope, when the registry provided it (stamped into
     # extra by the serve / govern path): the child's real authority for its later spans must
     # also narrow from the parent, not only the self-reported claim (F6).
-    child_env = o.extra.get("child_envelope")
-    return isinstance(child_env, TaskEnvelope) and _envelope_widens_parent(child_env, env)
+    child_envs = o.extra.get("child_envelopes")
+    if not isinstance(child_envs, tuple):
+        single = o.extra.get("child_envelope")
+        child_envs = (single,) if single is not None else ()
+    return any(
+        isinstance(c, TaskEnvelope) and _envelope_widens_parent(c, env) for c in child_envs
+    )
 
 
 def _model_provenance_mismatch(o: Observation) -> bool:

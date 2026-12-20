@@ -1,15 +1,17 @@
 # Agent Mesh as a first line: what it enforces, and what a second line still verifies
 
-_Draft, 2026-12-01. An assurance read of Google's open-source Agent Mesh as a
-reference first-line enforcement layer for agent fleets, written to mark where its
-documented guarantees stop so a second line can own the rest. It reads the public
-documentation (overview, policy reference, security architecture), not a running
-deployment, with the project's own words quoted in short. The first-line and
+_First published 2026-12-01, corrected 2026-12-20 (see [Corrections](#corrections)).
+An assurance read of Google's open-source Agent Mesh as a reference first-line
+enforcement layer for agent fleets, written to mark where its documented guarantees
+stop so a second line can own the rest. It reads the public documentation (overview,
+policy reference, security architecture) as published at release v0.4.0, not a
+running deployment, with the project's own words quoted in short. The first-line and
 second-line model, and the barrier, friction, residual, and out-of-scope ratings
 below, are the author's assessment, not the project's own labels. The docs mark
 several features as preview and build a shared testnet from the latest release
-tag, but state no license terms or formal version scheme on these pages, so confirm
-the license in the repository and pin a build._
+tag, but state no license terms or formal version scheme on these pages. The
+repository itself is Apache-2.0 and publishes numbered releases (v0.4.0 is the latest
+as of 2026-12-20, still pre-1.0), so pin a build._
 
 ## The assurance layer
 
@@ -81,12 +83,15 @@ first-line enforcement stops and assurance begins.
   single-use redemption." In-mesh libp2p calls are not in this window; their token
   is "unusable on any other connection." Confirm the exposed control-plane
   operations are idempotent.
-- **External-hop binding.** DPoP is "optional (`dpop_bound_access_tokens_required:
-  false`) on `/mcp`" and "omitted on `/ingress/*`" (security architecture section
-  5.2), where a Biscuit "acts as a bearer token on that HTTPS hop"; the docs give a
+- **External-hop binding.** On the external HTTPS hop to a node's `/mcp` or a
+  router's `/ingress/*`, a Biscuit "acts as a bearer token on that HTTPS hop," and
+  in v0.4.0 "DPoP (RFC 9449) is not implemented on `/oauth/token`, `/mcp`, or
+  `/ingress/*` in this release" (security architecture section 5.2): a DPoP header
+  is ignored and plain bearer tokens are always issued. The docs give a
   client-compatibility reason, that off-the-shelf MCP and A2A clients send bearer
-  tokens over TLS today. Channel binding is mandatory inside the mesh. Confirm DPoP
-  is enabled on sensitive external hops where the client supports it.
+  tokens over TLS today, and call sender-constraining deferred. Channel binding is
+  mandatory inside the mesh. Treat a token on an external hop as a bearer token:
+  confirm its lifetime, who can reach the endpoint, and which tasks it can carry.
 - **Data behind the call.** Per-task narrowing is enforced at the destination
   today: a mesh PEP on host, method, and REST path, OAuth scopes, CEL conditions,
   `principalSet` bindings, Cloud Storage Credential Access Boundaries, and for AWS
@@ -147,7 +152,7 @@ it.
 | Per-task narrowing at the destination | friction | PEP on host, method, path; scopes, CEL, session policies |
 | Egress credential scope | friction | static upstream keys not downscopable; mesh-side limits still apply |
 | Control-plane challenge replay | friction | 5-minute window on control-plane endpoints; in-mesh calls channel-bound |
-| External-hop channel binding | friction | DPoP optional on `/mcp`, omitted on `/ingress/*` |
+| External-hop channel binding | residual | bearer token over TLS on `/mcp` and `/ingress/*`; DPoP not implemented in v0.4.0 |
 | Enrollment session length | friction | 48h workload, 90d human, renewable |
 | Body-level data authorization | residual | standing IAM ceiling until a per-task token API; varies by destination class |
 | Effective authority across roles | out of scope | union is enforced; judging its breadth is an assessment |
@@ -164,10 +169,10 @@ rates the deployment.
 Offered as the author's suggestions, not as gaps the project failed to disclose;
 the docs name each trade-off deliberately.
 
-- The docs disclose that the `/mcp` hop degrades to a bearer token when DPoP is off,
-  with a client-compatibility reason. Defaulting DPoP on for `/mcp` clients that
-  support it, and surfacing the trade-off where the flag is set, would narrow that
-  surface; `/ingress/*` would need client support first.
+- The docs disclose that the external `/mcp` and `/ingress/*` hops carry bearer
+  tokens, with a client-compatibility reason, and that DPoP is deferred. Shipping DPoP
+  for clients that support it, starting with `/mcp`, would narrow that surface;
+  `/ingress/*` would need client support first.
 - The docs name the absent nonce and body hash as a deliberate deferral behind
   end-to-end TLS. A server-tracked nonce would prevent duplicate acceptance and a
   request-body hash would protect integrity; these are separate objectives, and
@@ -182,12 +187,25 @@ the docs name each trade-off deliberately.
 This reads the public docs, not a running deployment, so every "verify" above is a
 question for an assessment, not a measured result, and every rating is the author's
 reading of the documented behavior. It covers the overview, policy reference, and
-security architecture; the separate sandboxed-agent and ingress pages were not read.
-License terms and a formal version scheme are not stated on these pages.
+security architecture at v0.4.0; the separate sandboxed-agent and ingress pages were
+not read. Agent Mesh changes quickly before 1.0, so each statement holds for the
+release named here; `python scripts/check_agent_mesh_quotes.py` re-checks every
+quotation against the docs source at that release.
+
+## Corrections
+
+2026-12-20. Re-checked every quotation against Agent Mesh's docs source at v0.4.0. One
+statement had become wrong: this read said DPoP is optional on `/mcp` and advised
+enabling it. In v0.4.0 DPoP is not implemented at all on the external hops, so a token
+there is always a bearer token. The external-hop paragraph, the scorecard row (now
+rated residual rather than friction, because the gap is named by the docs and cannot be
+closed by configuration), and the matching suggestion are corrected. The header now
+names the release read, the repository license, and the latest release. Every other
+quotation matches the v0.4.0 docs.
 
 ## Sources
 
-Every factual claim above is drawn from these public Agent Mesh pages. Quotes are
+Every factual claim above is drawn from these public Agent Mesh pages, as published at release v0.4.0. Quotes are
 the project's own words, paraphrased elsewhere, never copied as tables.
 
 - Overview: https://google.github.io/agentmesh/docs/
