@@ -4,6 +4,37 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-21
+
+Found by a profile of the running server under the reference stack's gateway load
+(2026-12-21). No verdict changes: the replay pack replays its 7 decisions with the
+same results, and differs from 0.6.5's only in its version stamp and the chain
+hashes that follow from it.
+
+### Fixed
+- The server applied its evidence window (`StateLimits.evidence_window`, 2,048 records)
+  only after loading the durable ledger, so every record was loaded into memory first.
+  A 455 MB ledger (336,020 records) needed 1.36 GiB and 59 s to start and could not
+  start at all under a 512 MiB limit; once started, 0.6.5 answered no span copies in
+  the first benchmark run after it and then ran at about 520 calls/s. The window now
+  applies while the ledger loads, for the single ledger and for each regional ledger:
+  the same ledger starts in 22 s using 58 MiB. The file still keeps every record.
+  `tests/test_ledger_restart_bounded.py` covers both ledgers; the restart checks fail on
+  0.6.5. The SC2 bounded-state test had covered only the in-memory store.
+- The README number gate passed a claim it could no longer read. An edit that blanked
+  "740 passing" to "( passing" passed with 4 claims instead of 5. The gate now also
+  fails when a kind of count disappears, when a claim word loses its number, and when
+  one claim carries two numbers. `tests/test_number_gate_claims.py` covers each case,
+  including that incident.
+
+### Changed
+- The ledger file stays open for appends. Each record is still handed to the operating
+  system with its own unbuffered write before `write` returns, and lands at the end of
+  the file even if the file grew elsewhere; only the open and close per record are
+  gone. Under the stack's disk load those were about a fifth of ingest time in the
+  profile. In the reference stack's benchmark this made no measurable difference to
+  calls per second, because Yukti was no longer the limit on a fresh ledger.
+
 ## [0.6.5] - 2026-12-20
 
 A delegation fix from a follow-up probe of 0.6.4, and a committed throughput benchmark.

@@ -7,7 +7,8 @@ gate makes the README's test numbers single-sourced: it runs the suite with
 the *same* interpreter and fails the build if the README disagrees with what
 pytest actually reports.
 
-It checks three classes of claim against the live run:
+It checks three classes of claim against the live run, and fails if any class
+is missing, if a claim word has lost its number, or if one claim carries two:
 
   * "<N> tests"     -> total collected (passed + skipped + xfail + xpass)
   * "<N> passing"   -> passed
@@ -100,6 +101,43 @@ def run_suite() -> dict[str, int]:
     return counts
 
 
+# A claim word where its number has gone: right after "(", "," or "**" for
+# "passing"/"skipped", or "(" / "**" for "tests" (", tests," is ordinary prose).
+# Two numbers before one claim word means an edit left a stale one behind.
+DANGLING = re.compile(r"(?:\(|,|\*\*)\s*(passing|skipped)\b|(?:\(|\*\*)\s*(tests)\b")
+DOUBLED = re.compile(r"\b\d+\s+(\d+)\s+(tests|passing|skipped)\b")
+
+
+def claim_problems(text: str, expected: dict[str, int]) -> tuple[list[str], int]:
+    """Every way the README's test numbers can be wrong, and how many claims were checked.
+
+    A count that disagrees with the suite is the obvious one. The others are
+    claims that silently stop being checked: a kind that no longer appears at
+    all, a claim word whose number was blanked, or a number left beside a new
+    one. Each of those once let a broken README through with fewer claims.
+    """
+    problems: list[str] = []
+    checked = 0
+    for kind, pat in CLAIM_PATTERNS.items():
+        found = [int(m.group(1)) for m in pat.finditer(text)]
+        if not found:
+            problems.append(
+                f"  no '<N> {kind}' claim in README: every count "
+                "(tests, passing, skipped) must be stated so it can be checked"
+            )
+        for n in found:
+            checked += 1
+            if n != expected[kind]:
+                problems.append(f"  '{n} {kind}' in README != live {expected[kind]}")
+    for m in DANGLING.finditer(text):
+        line = text.count("\n", 0, m.start()) + 1
+        problems.append(f"  line {line}: '{m.group(0).strip()}' has lost its number")
+    for m in DOUBLED.finditer(text):
+        line = text.count("\n", 0, m.start()) + 1
+        problems.append(f"  line {line}: '{m.group(0)}' has two numbers for one claim")
+    return problems, checked
+
+
 def main() -> int:
     if not README.exists():
         sys.exit(f"number gate: {README} not found")
@@ -110,29 +148,10 @@ def main() -> int:
         "passing": counts["passed"],
         "skipped": counts["skipped"],
     }
-
-    text = README.read_text()
-    drift: list[str] = []
-    checked = 0
-    saw_tests = False
-
-    for kind, pat in CLAIM_PATTERNS.items():
-        found = [int(m.group(1)) for m in pat.finditer(text)]
-        if kind == "tests":
-            saw_tests = bool(found)
-        for n in found:
-            checked += 1
-            if n != expected[kind]:
-                drift.append(f"  '{n} {kind}' in README != live {expected[kind]}")
-
-    if not saw_tests:
-        sys.exit(
-            "number gate: no '<N> tests' claim found in README.md. "
-            "The test count must be stated so it can be checked against the suite."
-        )
+    drift, checked = claim_problems(README.read_text(), expected)
 
     if drift:
-        print("number gate: README test numbers are stale.", file=sys.stderr)
+        print("number gate: README test numbers are stale or incomplete.", file=sys.stderr)
         print("\n".join(drift), file=sys.stderr)
         print(
             f"  live: {counts['_collected']} tests "

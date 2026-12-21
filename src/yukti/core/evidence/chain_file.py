@@ -44,6 +44,8 @@ appended twice and never skipped. ``list_by_trace`` / ``iter_all`` /
 from __future__ import annotations
 
 import json
+import os
+import weakref
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -134,6 +136,13 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         self._bloom = bytearray(self._bloom_bits // 8 + 1)
         #: exact file scans made on a filter "maybe" (observability for tests)
         self.file_scans = 0
+        #: append-only descriptor, opened on the first write and kept open: each
+        #: record is still handed to the OS with its own unbuffered write before
+        #: ``write`` returns (as when the file was reopened per record), without
+        #: an open and a close per record (2026-12-21 profile: under disk load
+        #: those cost about a fifth of ingest)
+        self._fd: int | None = None
+        self._fd_finalizer: weakref.finalize[[int], ChainFileEvidenceStore] | None = None
         if self.path.exists():
             self._replay()
         else:
@@ -173,6 +182,24 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         if sha in self._records:
             return True
         return self._bloom_maybe(sha) and self._scan_for(sha) is not None
+
+    def _append(self, data: bytes) -> None:
+        """Append one whole ledger line with unbuffered writes (O_APPEND, so every
+        write lands at the current end of the file even if it grew elsewhere)."""
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            self._fd_finalizer = weakref.finalize(self, os.close, self._fd)
+        view = memoryview(data)
+        while view:
+            written = os.write(self._fd, view)
+            view = view[written:]
+
+    def close(self) -> None:
+        """Close the append descriptor (reopened on the next write)."""
+        if self._fd_finalizer is not None:
+            self._fd_finalizer()
+        self._fd = None
+        self._fd_finalizer = None
 
     async def read(self, sha256: str) -> EvidenceRecord | None:
         record = self._records.get(sha256)
@@ -273,8 +300,7 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
                 f'{{"entry_sha256": {dumps_sorted(entry_sha)}, '
                 f'"prev_entry": {tip}, "record": {doc_json}}}'
             )
-            with self.path.open("a") as fh:
-                fh.write(line + "\n")
+            self._append((line + "\n").encode())
             self._tip = entry_sha
             self._bloom_add(record.sha256)
         return sha

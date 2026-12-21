@@ -395,7 +395,7 @@ _SimAny = FleetSimulator | BreakoutSimulator | ScenarioSimulator
 
 
 def _build_for_mode(
-    mode: str, fleet_config: FleetConfig | None
+    mode: str, fleet_config: FleetConfig | None, limits: StateLimits | None = None
 ) -> tuple[Runtime, _SimAny, list[dict[str, str]], dict[str, str]]:
     """Build the (runtime, simulator, tile families, headline vocab) for a mode.
 
@@ -418,7 +418,12 @@ def _build_for_mode(
         families = DEFAULT_PATTERN_FAMILIES
         headline = _DEFAULT_HEADLINE
     if evidence_path := os.environ.get("YUKTI_EVIDENCE_PATH"):
-        runtime.evidence = ChainFileEvidenceStore(evidence_path)
+        # the window applies while the file is loaded, not only after: before
+        # 0.6.6 the whole ledger was loaded into memory first, so a large ledger
+        # could not start again (2026-12-21: 455 MB needed 1.36 GiB and 59 s)
+        runtime.evidence = ChainFileEvidenceStore(
+            evidence_path, max_index=(limits or StateLimits()).evidence_window
+        )
     if slack_url := os.environ.get("YUKTI_SLACK_WEBHOOK"):
         runtime.integrations.append(SlackIntegration(SlackConfig(webhook_url=HttpUrl(slack_url))))
     return runtime, simulator, families, headline
@@ -483,11 +488,15 @@ def _region_config_from_env() -> RegionConfig | None:
     )
 
 
-def _regional_evidence(runtime: Runtime, config: RegionConfig, region: str) -> None:
+def _regional_evidence(
+    runtime: Runtime, config: RegionConfig, region: str, limits: StateLimits | None = None
+) -> None:
     """Give ``runtime`` its region's own chain (durable when a directory is set)."""
     ledger = config.ledger(region)
     runtime.evidence = (
-        ChainFileEvidenceStore(ledger, region=region)
+        ChainFileEvidenceStore(
+            ledger, region=region, max_index=(limits or StateLimits()).evidence_window
+        )
         if ledger is not None
         else InMemoryEvidenceStore()
     )
@@ -1563,18 +1572,18 @@ def create_app(
             old_task.cancel()
             with suppress(asyncio.CancelledError):
                 await old_task
-        runtime, simulator, families, headline = _build_for_mode(mode, fleet_config)
+        runtime, simulator, families, headline = _build_for_mode(mode, fleet_config, limits)
         now = float(app.state.clock())
         if region_config is not None:
             # the app's own domain is the default region; every other region
             # is a separate domain with its own runtime and chain (SC7)
-            _regional_evidence(runtime, region_config, region_config.default)
+            _regional_evidence(runtime, region_config, region_config.default, limits)
             domains: dict[str, Any] = {region_config.default: app.state}
             for region in region_config.regions:
                 if region == region_config.default:
                     continue
                 rt = _runtime_for_mode(mode)
-                _regional_evidence(rt, region_config, region)
+                _regional_evidence(rt, region_config, region, limits)
                 dom = SimpleNamespace(
                     unbound_agent_decision=app.state.unbound_agent_decision,
                     allow_unauthenticated_ingest=app.state.allow_unauthenticated_ingest,
