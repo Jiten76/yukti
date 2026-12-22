@@ -4,6 +4,15 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-22
+
+- Fixes the 0.7.0 CI failure. mypy 2.5.0, newer than the version 0.7.0 was checked
+  with, rejected one expression in the relay binding (`src/yukti/serve/api.py`: a dict
+  whose inferred key type was too narrow to unpack into the span payload). The dict is
+  now annotated. Nothing changes at runtime: the same 963 tests pass.
+- The type checker and linter are pinned in the dev dependencies (`mypy==2.5.0`,
+  `ruff==0.15.12`), so CI checks with the same versions as a local run.
+
 ## [0.7.0] - 2026-12-21
 
 New behavior, all opt-in by configuration: with no relay and no instruction target

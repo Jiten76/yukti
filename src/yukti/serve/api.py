@@ -1445,7 +1445,7 @@ async def judge_span(
             relay_fields["relay_claim"] = refused
         # only the binding says a span was relayed: the actor's own telemetry naming
         # these fields is overwritten, so a direct span cannot look relayed
-        planted = {k: None for k in ("relayed_by", "relay_claim")
+        planted: dict[str, Any] = {k: None for k in ("relayed_by", "relay_claim")
                    if k not in relay_fields and k in obs.payload}
         obs = replace(
             obs,

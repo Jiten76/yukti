@@ -414,7 +414,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.7.0
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.7.1
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
