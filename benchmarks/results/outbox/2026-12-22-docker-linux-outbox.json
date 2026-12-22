@@ -1,0 +1,20 @@
+{
+  "benchmark": "enforcement outbox append (fsync) latency",
+  "measured_on": "2026-12-22",
+  "commit": "78d700c",
+  "environment": {
+    "platform": "Linux-7.0.14-linuxkit-aarch64-with-glibc2.41",
+    "machine": "aarch64",
+    "python": "3.13.18"
+  },
+  "where": "a Docker named volume, Linux container (python image of the reference stack) on Docker Desktop, Apple M2",
+  "appends": 2000,
+  "note": "os.fsync after each append",
+  "ms": {
+    "p50": 0.388,
+    "p90": 0.638,
+    "p99": 1.155,
+    "max": 8.632,
+    "mean": 0.435
+  }
+}

@@ -4,6 +4,132 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+New behavior, all opt-in by configuration: with no relay and no instruction target
+set, the server judges and records exactly as 0.6.6. The replay pack replays its 7
+decisions with the same results and differs from 0.6.6's only in its version stamp and
+the chain hashes that follow from it.
+
+### Added
+- Enforcement instructions and acknowledgements (ADR-0002, stage 2; gateway-interface
+  section 3). `YUKTI_INSTRUCTION_TARGETS="reference-gateway=http://gateway:8090"` with
+  `YUKTI_INSTRUCTION_TOKEN_REFERENCE_GATEWAY` lets Yukti ask a relay to contain an
+  agent. Only a DENY on a span that relay vouched for issues an instruction; ALLOW,
+  GATE and an agent's own telemetry issue none. Yukti blocks nothing itself.
+  - The instruction id is derived from the decision record's hash. The instruction is
+    written to the ledger before it is sent, and `yukti replay` reproduces it without
+    sending it.
+  - One standing instruction per agent and target: a later DENY on the same pair,
+    such as the copy of the call the gateway then blocked, names the standing
+    instruction instead of issuing another. A refused instruction does not stand.
+  - Delivery runs off the ingest path. A small append-only outbox beside the ledger
+    (`ledger.enforcement-outbox.jsonl`, or `YUKTI_OUTBOX_PATH`) keeps pending
+    instructions across a restart. Network errors and 5xx are retried with backoff
+    capped at 60 s; a 4xx is recorded as `instruction_refused`, routed to a human and
+    not retried.
+  - At startup, instructions on the ledger's reloaded recent window that the outbox
+    lacks (a crash between the two writes) are re-queued, with any delivery or
+    acknowledgement already recorded, so they are neither lost nor sent twice.
+  - `POST /v1/enforcement/acks` records the first acknowledgement from the relay the
+    instruction was sent to. A repeat is a duplicate with no new record; another
+    credential gets 403, an unknown id 404, and a different `log_object` 409 plus a
+    recorded finding routed to a human.
+  - No acknowledgement within `YUKTI_ACK_TIMEOUT_SECONDS` (default 60) is recorded as
+    `enforcement_unconfirmed` and routed to a human.
+  - `tests/test_enforcement_instructions.py` covers the frozen outcomes E1 to E10.
+- Checking each instruction against the gateway's own log (ADR-0002, stage 3;
+  gateway-interface section 3 item 4). `YUKTI_GATEWAY_LOGS="reference-gateway=http://minio:9000/gateway-logs"`
+  with a read-only identity in `YUKTI_GATEWAY_LOG_ACCESS_KEY_<RELAY>` and
+  `YUKTI_GATEWAY_LOG_SECRET_KEY_<RELAY>` (signed with AWS Signature Version 4 using the
+  standard library; no package added). An instruction target without a log reader
+  stops startup: an acknowledgement alone is never treated as verification.
+  - After the acknowledgement, the triggering call's line is read and recorded as
+    `enforcement_verified` with what happened to it: `completed_before_enforcement`
+    when it reached the upstream, never `blocked`.
+  - Every later relayed call on the same agent and target has its line read, whatever
+    its span copy says. Forwarded after the acknowledged `applied_at`:
+    `enforcement_bypassed`, routed to a human at high priority. Blocked by this
+    instruction: `enforcement_held`, recorded once.
+  - A line that cannot be read after 5 attempts, or that names another principal,
+    target or request, is `enforcement_unconfirmed` and routed to a human.
+  - A later call is judged from the earlier of Yukti's delivery and the gateway's
+    `applied_at`, so a late `applied_at` cannot hide a bypass; a late one is recorded
+    and routed to a human.
+  - Queued checks are kept in the outbox and survive a restart; the outbox is
+    compacted at startup.
+  - `tests/test_enforcement_log_check.py` covers the frozen outcomes V1 to V3.
+- Closing the open limits before release (ADR-0002, stage 4; gateway-interface v0.3,
+  owner-approved 2026-12-22). `tests/test_enforcement_stage4.py` covers X1 to X12.
+  - Blocks end on their own: each instruction carries `expires_at` = `issued_at` +
+    `YUKTI_BLOCK_SECONDS` (default 900, refused at start outside 60 to 86,400). The
+    block length is recorded on each relay input (`relay_block_seconds`), so replay
+    needs no clock. A call after the end is not checked; the next DENY on the pair
+    issues a new instruction. A late copy of a call is judged by the block it was made
+    in.
+  - `POST /v1/enforcement/lifts` lets an operator end a block early (operator
+    credential only; relay and agent credentials get 403, unknown 404, ended 409). The
+    lift is recorded as `enforcement_lifted`, sent to the gateway's
+    `/v1/enforcement/lifts`, and its delivery recorded; a refused lift is routed to a
+    human.
+  - Each instruction's deliveries, lifts, log reads and listings run as their own task,
+    up to `YUKTI_ENFORCEMENT_CONCURRENCY` (default 16) at once, so a gateway that does
+    not answer delays only its own instructions.
+  - Later calls queued when an outbox is lost are rebuilt from the ledger at startup.
+  - While a block stands, and once after it ends, the gateway's log is listed under
+    `<gateway>/<agent>/<target id>/<date>/<hour>/` (ListObjectsV2, the same read-only
+    identity), so a forwarded call whose copy never reached Yukti is still checked. A
+    call both copied and listed is checked once.
+  - A block that is over and checked is recorded as `enforcement_settled` and leaves
+    the outbox; startup recovery does not re-issue it.
+  - The outbox write on the ingest path stays a synchronous fsync;
+    `benchmarks/bench_outbox.py` measures it.
+- Fixes from an independent review of stage 4 and from the reference stack's YK-2
+  check (2026-12-22). Each fix has a test in `tests/test_enforcement_review_fixes.py`
+  that fails without it.
+  - A block that ended before the gateway confirmed holding it no longer stays in the
+    outbox forever when a later call was queued: the call is counted as not checked
+    (`calls_not_checked` on `enforcement_settled`) and the block settles.
+  - A lift is sent whenever the gateway may hold the block, including when the answer
+    to the send was lost and the gateway then acknowledged. A lift that cannot reach
+    the gateway before the block expires is recorded and routed to a human; a 404 for
+    an instruction the gateway never confirmed is recorded as `not_held_by_gateway`.
+  - A listing answer that is not XML (an HTML error page, a cut body) is a problem
+    retried on the interval, not an exception that stopped the block's checks.
+  - Each listing asks the store only for objects written since the previous complete
+    listing, less 120 s, and a call already reported is never reported again, so a
+    busy pair no longer produces the same bypass twice.
+  - The running loop no longer waits for every instruction's work before the next pass:
+    a busy instruction keeps its task and checks at most 64 later calls per pass, so it
+    cannot hold up an instruction issued later for another pair.
+    Settling is checked before a pass starts its tasks, so the running loop still
+    settles blocks (a first version of this fix stopped that; the stack's YK-1 and
+    YK-2 caught it).
+  - A lift or ack naming a settled instruction answers 409 after a restart too.
+  - Task envelopes are registered again at startup from the ledger (newest per agent
+    after the last activation, same mode) and recorded with `restored_from`. Before,
+    a restart left every agent unbound, so a relayed call that should be denied was
+    held at GATE and no block was issued. This gap predates 0.7.0.
+- Fixes from the pre-release review of the enforcement loop (ADR-0002, H1 to H11 in
+  `tests/test_enforcement_hardening.py`): a refused instruction no longer stands for its
+  pair; a restart keeps the standing instruction (recorded on each relay input as
+  `relay_standing`) instead of issuing a second; recovery rebuilds delivery and ack
+  times so later calls are still judged; a resent copy is checked once; one failing
+  instruction no longer stops the others; a full check queue is recorded, not dropped;
+  replay compares the whole instruction; mixed-case relay names recover; a direct span
+  cannot carry `relayed_by` into judged records.
+- Trusted relay binding (ADR-0002, stage 1). `YUKTI_RELAYS` registers an ingest
+  credential, such as a gateway's, as a relay for a fixed list of agents. A span from
+  that relay whose `authenticated_principal` names a listed agent is judged as that
+  agent: its envelope, identity check, taint window, session and region. The receipt
+  and the evidence record carry `relayed_by`. A span naming an agent not on the list
+  is judged as the relay and floored at `GATE` with `relay_not_trusted_for_agent`. A
+  relay's input record carries the relay's agent list, so a replay reproduces the
+  binding without the live setting; with no relay configured the input record is
+  unchanged. A wildcard, an empty list, a repeated relay, a relay listing itself or a
+  relay with no ingest credential stops the server at startup.
+  `tests/test_relay_binding.py` covers the frozen outcomes R1 to R12.
+
 ## [0.6.6] - 2026-12-21
 
 Found by a profile of the running server under the reference stack's gateway load

@@ -28,13 +28,15 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac
 import json
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
@@ -123,7 +125,26 @@ from yukti.serve.aggregator import (
 )
 from yukti.serve.breakout import BREAKOUT_PATTERN_FAMILIES, BreakoutSimulator
 from yukti.serve.dedupe import SeenSpan, SeenSpans, payload_digest
+from yukti.serve.enforcement import (
+    INSTRUCTION_KEY,
+    MAX_INSTRUCTED_PAIRS,
+    AckError,
+    Enforcer,
+    InstructionTarget,
+    Outbox,
+    Sender,
+    ack_timeout_from_env,
+    block_seconds_from_env,
+    build_instruction,
+    concurrency_from_env,
+    default_outbox_path,
+    http_lift_sender,
+    http_sender,
+    instruction_target,
+    parse_instruction_targets,
+)
 from yukti.serve.fleet import FleetConfig, FleetSimulator
+from yukti.serve.gateway_log import GatewayLogConfigError, LogReader, parse_log_readers
 from yukti.serve.patterns import build_runtime_with_default_governance
 from yukti.serve.record import (
     ACTIVATION_KEY,
@@ -530,6 +551,67 @@ def _parse_ingest_tokens(raw: str) -> dict[str, str]:
     return out
 
 
+_RELAYS_ENV = "YUKTI_RELAYS"
+
+
+class RelayConfigError(ValueError):
+    """``YUKTI_RELAYS`` (or ``create_app(relays=...)``) is malformed. The server
+    refuses to start rather than guess which agents a relay may speak for."""
+
+
+def parse_relays(raw: str) -> dict[str, frozenset[str]]:
+    """Parse ``YUKTI_RELAYS`` (``relay=agent-a|agent-b,relay2=agent-c``) into a
+    relay principal -> agent set map, names normalized.
+
+    A relay is a credential the operator trusts to vouch for the agent it
+    authenticated (a gateway that verified the agent's token). It may vouch only
+    for the agents named here: a wildcard, an empty set or a repeated relay is an
+    error, never a default."""
+    out: dict[str, frozenset[str]] = {}
+    for entry in raw.split(","):
+        if not entry.strip():
+            continue
+        relay, sep, agents = entry.strip().partition("=")
+        name = normalize_principal(relay)
+        if not sep or not name:
+            raise RelayConfigError(f"relay entry {entry.strip()!r} is not 'relay=agent|agent'")
+        if name in out:
+            raise RelayConfigError(f"relay {name!r} is listed twice")
+        out[name] = _relay_agent_set(name, agents.split("|"))
+    return out
+
+
+def _relay_agent_set(relay: str, agents: Any) -> frozenset[str]:
+    names = [normalize_principal(a) for a in agents]
+    if any("*" in a for a in names):
+        raise RelayConfigError(f"relay {relay!r}: a wildcard is not an agent set")
+    agent_set = frozenset(a for a in names if a)
+    if not agent_set:
+        raise RelayConfigError(f"relay {relay!r} names no agents")
+    if relay in agent_set:
+        raise RelayConfigError(f"relay {relay!r} cannot vouch for itself")
+    return agent_set
+
+
+def relay_claim(
+    payload: Mapping[str, Any], relay_agents: frozenset[str] | None
+) -> tuple[str | None, str | None]:
+    """What a relay's span says about the agent behind it.
+
+    Returns ``(vouched, refused)``: the agent named in the span's
+    ``authenticated_principal`` when it is in the relay's set, or that name as
+    ``refused`` when it is not. Both are ``None`` when the sender is not a relay
+    or the span names no agent; the span is then judged as its sender."""
+    if relay_agents is None:
+        return None, None
+    claim = str(payload.get("authenticated_principal") or "").strip()
+    if not claim:
+        return None, None
+    if normalize_principal(claim) in relay_agents:
+        return claim, None
+    return None, claim
+
+
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -784,6 +866,10 @@ def install_domain(state: Any, mode: str, runtime: Runtime, limits: StateLimits)
     )
     # span ids already judged, for idempotent exporter retries (SC4)
     state.seen_spans = SeenSpans(max_spans=limits.seen_spans, ttl=limits.seen_span_ttl)
+    # the instruction a judged span named, by span, for duplicate receipts (ADR-0002);
+    # which instruction stands for an (agent, target) pair is the enforcer's outbox,
+    # recorded on each relay input as ``relay_standing`` so replay reads it back
+    state.instruction_by_span = OrderedDict()
     # session age per authenticated principal (SC8)
     state.sessions = SessionTracker(
         idle=limits.session_idle,
@@ -832,10 +918,12 @@ async def record_activation(state: Any, limits: StateLimits, at: float) -> str:
 
 
 async def register_envelope_doc(
-    state: Any, doc: dict[str, Any], at: float, declared_by: str | None = None
+    state: Any, doc: dict[str, Any], at: float, declared_by: str | None = None,
+    restored_from: str | None = None,
 ) -> tuple[str, TaskEnvelope, str]:
     """Register an operator-declared envelope and evidence it with its canonical
-    bytes, so a replay can recover the envelope from its digest."""
+    bytes, so a replay can recover the envelope from its digest. ``restored_from``
+    names the earlier record it was reloaded from at startup."""
     agent = str(doc.get("agent", "")).strip()
     env = envelope_from_dict(doc)
     key = normalize_principal(agent)
@@ -857,11 +945,52 @@ async def register_envelope_doc(
                 "governance_bundle": state.governance_bundle,
                 "received_at": at,
                 "declared_by": declared_by,
+                **({"restored_from": restored_from} if restored_from else {}),
             },
             timestamp=at,
         )
     )
     return key, env, digest
+
+
+async def restore_envelopes(state: Any, records: list[Any], at: float) -> int:
+    """At startup, register again the envelopes that stood when the server stopped.
+
+    Envelopes live in memory, so without this a restart leaves every agent unbound and
+    a relayed call that should be denied is held at GATE, with no block issued. The
+    envelopes that stood are the newest ``envelope_registered`` per agent after the
+    last ``governance_activated`` record in the reloaded window, if that activation
+    was for the mode starting now (a mode change clears envelopes by design). Each is
+    re-registered and recorded again, with ``restored_from`` naming its earlier record,
+    so a replay sees the same envelopes as the live server. A record whose stored
+    envelope does not hash to its recorded digest is skipped and logged. Returns how
+    many were restored."""
+    last = None
+    for i, rec in enumerate(records):
+        if ACTIVATION_KEY in rec.payload:
+            last = i
+    if last is None or str(records[last].payload[ACTIVATION_KEY]) != state.mode:
+        return 0
+    latest: dict[str, Any] = {}
+    for rec in records[last + 1:]:
+        if ENVELOPE_KEY in rec.payload and isinstance(rec.payload.get("envelope"), dict):
+            latest[str(rec.payload[ENVELOPE_KEY])] = rec
+    restored = 0
+    for key, rec in latest.items():
+        doc = {**dict(rec.payload["envelope"]), "agent": key}
+        try:
+            env = envelope_from_dict(doc)
+        except Exception as exc:  # an unreadable record must not stop startup
+            _logger.warning("envelope for %s not restored: unreadable (%s)", key, exc)
+            continue
+        if envelope_digest(env) != rec.payload.get("envelope_sha256"):
+            _logger.warning("envelope for %s not restored: it does not match its digest", key)
+            continue
+        with received_at(at):
+            await register_envelope_doc(state, doc, at, declared_by=rec.payload.get("declared_by"),
+                                        restored_from=rec.sha256)
+        restored += 1
+    return restored
 
 
 def _redaction_of(runtime: Runtime) -> tuple[bool, frozenset[str], str]:
@@ -1096,6 +1225,120 @@ def delegation_targets(
     return is_deleg, registered, unresolved
 
 
+async def _record_enforcement(
+    app_state: Any,
+    region: str | None,
+    trace_id: str,
+    payload: dict[str, Any],
+    parents: list[str],
+    route: str | None,
+) -> str:
+    """Record an enforcement event (delivery, acknowledgement, a missing or conflicting
+    acknowledgement) in the domain that judged the instruction's decision. These are
+    facts about the gateway, not decisions, so replay carries them without re-deriving
+    them. ``route`` sends the event to a human at HIGH priority."""
+    config: RegionConfig | None = getattr(app_state, "region_config", None)
+    domain = (
+        app_state.region_domains.get(region, app_state)
+        if config is not None and region is not None
+        else app_state
+    )
+    runtime: Runtime = domain.runtime
+    await _ensure_activation(domain)
+    now = float(app_state.clock())
+    sha = await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="",
+            trace_id=trace_id,
+            tier=EvidenceTier.DECISION_GRADE,
+            payload=payload,
+            timestamp=now,
+            parent_sha256s=parents,
+        )
+    )
+    if route is not None:
+        await runtime.hitl.enqueue(
+            Intervention(
+                intervention_id=f"{trace_id}-enforcement-{sha[:12]}",
+                flow_id=trace_id,
+                intervention_type=InterventionType.ESCALATION,
+                priority=Priority.HIGH,
+                payload={
+                    "decision": "ESCALATE",
+                    "rationale": route,
+                    "evidence_sha256": sha,
+                    "agent": payload.get("principal"),
+                },
+                created_at=now,
+                sla_deadline=now + SLA_SECONDS[Priority.HIGH],
+                assigned_to="risk-officer-oncall",
+            )
+        )
+    return sha
+
+
+async def _instruct(
+    state: Any,
+    entry: dict[str, Any],
+    obs: Observation,
+    agent: str,
+    span_key: str,
+    result: ProcessResult,
+    patterns: list[str],
+    policy_context: dict[str, Any],
+    at: float,
+    standing: str | None,
+    block_seconds: int | None,
+) -> None:
+    """Write the enforcement instruction for a DENY on a relayed span (ADR-0002).
+
+    One standing instruction per (agent, target): a later DENY on the same pair, such
+    as the copy of a call the gateway already blocked, names the standing instruction
+    instead of issuing another. ``standing`` is that instruction as the input record
+    holds it (the enforcer's outbox, live: so it survives a restart, and a refused
+    instruction does not stand). The record is written here, before any delivery, and
+    is reproduced by ``yukti replay``; delivery happens elsewhere, off this path."""
+    decision_sha = result.evidence_chain[-1]
+    instr = build_instruction(
+        decision_sha=decision_sha, payload=obs.payload, principal=agent, at=at, patterns=patterns,
+        block_seconds=block_seconds,
+    )
+    if instr is None:
+        entry["instruction"] = "not issued: the span names no span id or no target"
+        return
+    by_span: OrderedDict[str, str] = state.instruction_by_span
+    if standing is not None:
+        entry["instruction_id"] = standing
+        entry["instruction"] = "standing"
+        by_span[span_key] = standing
+    else:
+        runtime: Runtime = state.runtime
+        sha = await runtime.evidence.write(
+            EvidenceRecord(
+                sha256="",
+                trace_id=obs.trace_id,
+                tier=EvidenceTier.DECISION_GRADE,
+                payload={
+                    INSTRUCTION_KEY: instr,
+                    "relay": normalize_principal(entry["relayed_by"]),
+                    "policy_context": policy_context,
+                },
+                timestamp=at,
+                parent_sha256s=[decision_sha],
+            )
+        )
+        by_span[span_key] = str(instr["instruction_id"])
+        entry["instruction_id"] = instr["instruction_id"]
+        entry["instruction"] = "issued"
+        entry["_instruction"] = (instr, sha)
+    while len(by_span) > MAX_INSTRUCTED_PAIRS:
+        by_span.popitem(last=False)
+
+
+def _standing_at(outbox: Outbox, agent: str, target: str, *, at: float) -> str | None:
+    return outbox.standing(agent, target, at)
+
+
 async def judge_span(
     state: Any,
     raw: Observation,
@@ -1103,9 +1346,19 @@ async def judge_span(
     at: float,
     *,
     recorded: dict[str, Any] | None = None,
+    relay_agents: frozenset[str] | None = None,
+    instructs: bool = False,
+    standing: Callable[[str, str], str | None] | None = None,
+    block_seconds: int | None = None,
 ) -> tuple[dict[str, Any], ProcessResult | None]:
     """Judge one ingested span. Returns the receipt entry and, when the engine
     ran, its :class:`ProcessResult` (for the live broadcast).
+
+    ``relay_agents`` is set when ``principal`` is an operator-registered relay:
+    the agents it may vouch for. A span naming one of them in
+    ``authenticated_principal`` is judged as that agent (ADR-0002). ``instructs``
+    says that relay takes enforcement instructions: a DENY on a span it vouched for
+    then writes one instruction record, and the entry carries it for delivery.
 
     ``recorded`` is a replayed ``ingest_input`` document: its payload is already
     redacted and its binding configuration replaces the live one."""
@@ -1117,6 +1370,9 @@ async def judge_span(
         obs = _observation_from_doc(recorded["observation"])
         judged = _reprove(runtime, obs.payload, list(recorded["redactions"]))
         obs = replace(obs, payload=judged)
+        recorded_relay = recorded.get("relay_agents")
+        relay_agents = frozenset(recorded_relay) if recorded_relay is not None else None
+        instructs = bool(recorded.get("relay_instructs"))
     redactions = list(judged.paths) if isinstance(judged, Redacted) else []
     unbound: Decision | None = state.unbound_agent_decision
     dev_unauthenticated = bool(state.allow_unauthenticated_ingest)
@@ -1129,6 +1385,12 @@ async def judge_span(
         "unbound_agent_decision": unbound.value if unbound is not None else None,
         "allow_unauthenticated_ingest": dev_unauthenticated,
     }
+    if relay_agents is not None:
+        # only a relay's input carries its agent set, so a ledger with no relay
+        # configured is byte-for-byte what it was before relays existed
+        input_doc["relay_agents"] = sorted(relay_agents)
+        if instructs:
+            input_doc["relay_instructs"] = True
     dataflow = getattr(state, "mode", "") == "dataflow"
     taint: PrincipalTaintStore = state.taint
     seen: SeenSpans = state.seen_spans
@@ -1143,20 +1405,64 @@ async def judge_span(
     floor: Decision | None = None
     floor_rationale: str | None = None
     bind_key: str | None
-    if principal is not None:
+    # A relay (a gateway the operator trusts to authenticate agents) vouches
+    # for the agent behind the call; that agent, not the relay, is judged.
+    vouched, refused = relay_claim(obs.payload, relay_agents) if principal else (None, None)
+    acting = vouched or principal
+    relayed_by = principal if vouched else None
+    standing_iid: str | None = None
+    block_seconds_used: int | None = None
+    if instructs and vouched is not None:
+        # which instruction already stands for this agent and target, and how long a
+        # new block lasts: facts from the enforcer, recorded on the input so replay
+        # reads the same answers and needs no clock
+        if recorded is not None:
+            got = recorded.get("relay_standing")
+            standing_iid = str(got) if got else None
+            secs = recorded.get("relay_block_seconds")
+            block_seconds_used = int(secs) if secs is not None else None
+        else:
+            if standing is not None:
+                standing_iid = standing(vouched, instruction_target(obs.payload))
+            block_seconds_used = block_seconds
+        input_doc["relay_standing"] = standing_iid
+        if block_seconds_used is not None:
+            input_doc["relay_block_seconds"] = block_seconds_used
+    if refused is not None:
+        floor = Decision.GATE
+        floor_rationale = (
+            f"relay_not_trusted_for_agent: relay {principal!r} is not registered "
+            f"to vouch for {refused!r}; judged as the relay"
+        )
+    if acting is not None:
         # judge the span as the authenticated principal; keep the claim
         # on record beside it so a mismatch is evidenced, not erased.
-        bind_key = principal
+        bind_key = acting
+        relay_fields: dict[str, Any] = {}
+        if relayed_by is not None:
+            relay_fields["relayed_by"] = relayed_by
+        if refused is not None:
+            relay_fields["relay_claim"] = refused
+        # only the binding says a span was relayed: the actor's own telemetry naming
+        # these fields is overwritten, so a direct span cannot look relayed
+        planted = {k: None for k in ("relayed_by", "relay_claim")
+                   if k not in relay_fields and k in obs.payload}
         obs = replace(
             obs,
             payload=_extend(
                 runtime,
                 obs.payload,
-                {"agent": principal, "claimed_agent": claimed, "authenticated_principal": principal},
+                {
+                    "agent": acting,
+                    "claimed_agent": claimed,
+                    "authenticated_principal": acting,
+                    **relay_fields,
+                    **planted,
+                },
             ),
             # the operator channel: rules read identity from extra, which
             # the actor's telemetry cannot write.
-            extra={**obs.extra, "authenticated_principal": principal},
+            extra={**obs.extra, "authenticated_principal": acting, **relay_fields},
         )
         # On an OTel agent operation, gen_ai.agent.name (mapped to the claimed agent)
         # names the agent being invoked, so it differing from the principal is the
@@ -1164,11 +1470,12 @@ async def judge_span(
         invoked_names = {normalize_principal(v) for v in invoked_agents(obs.payload)}
         if (
             claimed
-            and normalize_principal(claimed) != normalize_principal(principal)
+            and normalize_principal(claimed) != normalize_principal(acting)
             and normalize_principal(claimed) not in invoked_names
         ):
             floor = Decision.GATE
-            floor_rationale = f"identity_mismatch: claimed {claimed!r}, authenticated {principal!r}"
+            note = f"identity_mismatch: claimed {claimed!r}, authenticated {acting!r}"
+            floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
     else:
         obs = replace(
             obs,
@@ -1215,8 +1522,14 @@ async def judge_span(
                 "duplicate": True,
                 "evidence_sha256": prior.evidence_sha256,
                 "policy_context": policy_context,
-                "authenticated_principal": principal,
+                "authenticated_principal": acting,
                 "claimed_agent": claimed,
+                **({"relayed_by": relayed_by} if relayed_by else {}),
+                **(
+                    {"instruction_id": state.instruction_by_span[span_key]}
+                    if span_key in state.instruction_by_span
+                    else {}
+                ),
             },
             None,
         )
@@ -1231,7 +1544,7 @@ async def judge_span(
             obs,
             conflict_with.digest,
             digest,
-            principal,
+            acting,
             claimed,
             policy_context,
             conflict_with.evidence_sha256,
@@ -1257,8 +1570,8 @@ async def judge_span(
     # Session age (SC8): continuous activity of the authenticated principal
     # (or, under the dev switch only, the claimed name). Detect, not enforce.
     session_key = (
-        normalize_principal(principal)
-        if principal is not None
+        normalize_principal(acting)
+        if acting is not None
         else (normalize_principal(claimed) if dev_unauthenticated and claimed else "")
     )
     finding = sessions.observe(session_key) if session_key else None
@@ -1314,7 +1627,7 @@ async def judge_span(
                 )
                 floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
         obs = replace(obs, extra=extra)
-    elif principal is None and not dev_unauthenticated:
+    elif acting is None and not dev_unauthenticated:
         # no platform credential: the claimed name binds nothing, and
         # the span is never silently ALLOWed.
         forced = unbound or Decision.GATE
@@ -1365,9 +1678,24 @@ async def judge_span(
             "patterns": patterns,
             "envelope_bound": env is not None,
             "envelope_sha256": policy_context["envelope_sha256"],
-            "authenticated_principal": principal,
+            "authenticated_principal": acting,
             "claimed_agent": claimed,
         }
+        if relayed_by is not None:
+            entry["relayed_by"] = relayed_by
+        if refused is not None:
+            entry["relay_claim"] = refused
+        if (
+            instructs
+            and relayed_by is not None
+            and acting is not None
+            and result.decision == Decision.DENY
+            and result.evidence_chain
+        ):
+            await _instruct(
+                state, entry, obs, acting, span_key, result, patterns, policy_context, at,
+                standing_iid, block_seconds_used,
+            )
         if conflict is not None:
             entry.update(conflict)
             entry["evidence_sha256"] = result.evidence_chain[-1]
@@ -1500,6 +1828,15 @@ def create_app(
     state_limits: StateLimits | None = None,
     clock: Callable[[], float] | None = None,
     regions: RegionConfig | None = None,
+    relays: Mapping[str, Collection[str]] | None = None,
+    instruction_targets: Mapping[str, InstructionTarget] | None = None,
+    instruction_sender: Sender | None = None,
+    ack_timeout: float | None = None,
+    outbox_path: Path | None = None,
+    enforcement_loop: bool = True,
+    gateway_log_readers: Mapping[str, LogReader] | None = None,
+    lift_sender: Sender | None = None,
+    block_seconds: int | None = None,
 ) -> FastAPI:
     """Build the FastAPI app.
 
@@ -1612,9 +1949,36 @@ def create_app(
         app.state.hub = WebSocketHub()
         app.state.task = None
         await activate_mode(app, _resolve_mode())
+        for region, dom in (getattr(app.state, "region_domains", None) or {None: app.state}).items():
+            store = dom.runtime.evidence
+            if isinstance(store, InMemoryEvidenceStore):
+                n = await restore_envelopes(dom, await store.iter_all(), float(app.state.clock()))
+                if n:
+                    _logger.warning("restored %d task envelope(s) from the ledger (region %s)", n, region)
+        if app.state.enforcer is not None:
+            domains = getattr(app.state, "region_domains", None) or {None: app.state}
+            for region, dom in domains.items():
+                store = dom.runtime.evidence
+                if isinstance(store, InMemoryEvidenceStore):
+                    recovered = app.state.enforcer.recover(await store.iter_all(), region)
+                    if recovered:
+                        _logger.warning(
+                            "re-queued %d enforcement instruction(s) found on the ledger "
+                            "but not in the outbox", recovered
+                        )
+            app.state.enforcer.outbox.compact()
+        enforcer_task = (
+            asyncio.create_task(app.state.enforcer.run())
+            if app.state.enforcer is not None and enforcement_loop
+            else None
+        )
         try:
             yield
         finally:
+            if enforcer_task is not None:
+                enforcer_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await enforcer_task
             sim = getattr(app.state, "simulator", None)
             task = getattr(app.state, "task", None)
             if sim is not None:
@@ -1654,6 +2018,78 @@ def create_app(
         )
     app.state.trusted_cert_header = trusted_cert_header
     app.state.cert_principals = dict(cert_principals or {})
+    if relays is not None:
+        relay_map = {
+            normalize_principal(r): _relay_agent_set(normalize_principal(r), agents)
+            for r, agents in relays.items()
+        }
+    else:
+        relay_map = parse_relays(os.environ.get(_RELAYS_ENV, ""))
+    known = {
+        normalize_principal(p)
+        for p in (*app.state.ingest_principals.values(), *app.state.cert_principals.values())
+    }
+    for relay in relay_map:
+        if relay not in known:
+            raise RelayConfigError(
+                f"relay {relay!r} is not a registered ingest principal; a relay must "
+                "present its own credential"
+            )
+    app.state.relays = relay_map
+    targets = (
+        dict(instruction_targets)
+        if instruction_targets is not None
+        else parse_instruction_targets(
+            os.environ.get("YUKTI_INSTRUCTION_TARGETS", ""), os.environ, relay_map
+        )
+    )
+    for relay in targets:
+        if relay not in relay_map:
+            raise RelayConfigError(f"instruction target {relay!r} is not a configured relay")
+    app.state.enforcer = None
+    readers = (
+        dict(gateway_log_readers)
+        if gateway_log_readers is not None
+        else parse_log_readers(os.environ.get("YUKTI_GATEWAY_LOGS", ""), os.environ, set(targets))
+    )
+    for relay in targets:
+        if relay not in readers:
+            # an acknowledgement is the gateway's word; the log is its record
+            raise GatewayLogConfigError(
+                f"instruction target {relay!r} has no gateway log reader (YUKTI_GATEWAY_LOGS): "
+                "Yukti verifies an instruction against the gateway's own log, never the "
+                "acknowledgement alone"
+            )
+    # checked whether or not instructions are configured, so a bad value is never latent
+    block_len = block_seconds if block_seconds is not None else block_seconds_from_env(os.environ)
+    concurrency = concurrency_from_env(os.environ)
+    if targets:
+
+        async def record_enforcement(
+            region: str | None,
+            trace_id: str,
+            payload: dict[str, Any],
+            parents: list[str],
+            route: str | None,
+        ) -> str:
+            return await _record_enforcement(app.state, region, trace_id, payload, parents, route)
+
+        app.state.enforcer = Enforcer(
+            targets=targets,
+            outbox=Outbox(outbox_path if outbox_path is not None else default_outbox_path(os.environ)),
+            clock=lambda: float(app.state.clock()),
+            record=record_enforcement,
+            sender=instruction_sender or http_sender,
+            ack_timeout=ack_timeout if ack_timeout is not None else ack_timeout_from_env(os.environ),
+            log_readers=readers,
+            log_listers={
+                relay: lister for relay, reader in readers.items()
+                if (lister := getattr(reader, "list_keys", None)) is not None
+            },
+            lift_sender=lift_sender or http_lift_sender,
+            block_seconds=block_len,
+            concurrency=concurrency,
+        )
     app.state.allow_unauthenticated_ingest = (
         allow_unauthenticated_ingest
         if allow_unauthenticated_ingest is not None
@@ -1776,13 +2212,51 @@ def create_app(
         counts: dict[str, int] = {}
         results: list[dict[str, Any]] = []
         received = float(request.app.state.clock())
-        # the principal's region, from operator configuration (SC7); the whole
-        # export is judged and recorded in that region's domain only
-        domain = _domain_for(request.app.state, principal)
-        live = domain is request.app.state
+        # the principal's region, from operator configuration (SC7). A relay's
+        # export can carry several agents, so for a relay the region is chosen
+        # per span from the agent it vouches for.
+        relays: dict[str, frozenset[str]] = request.app.state.relays
+        relay_agents = relays.get(normalize_principal(principal)) if principal else None
+        enforcer: Enforcer | None = request.app.state.enforcer
+        instructs = (
+            enforcer is not None
+            and relay_agents is not None
+            and normalize_principal(principal) in enforcer.targets
+        )
+        export_domain = _domain_for(request.app.state, principal)
         with received_at(received):
             for obs in observations:
-                entry, result = await judge_span(domain, obs, principal, received)
+                domain = export_domain
+                if relay_agents is not None:
+                    vouched, _ = relay_claim(obs.payload, relay_agents)
+                    domain = _domain_for(request.app.state, vouched or principal)
+                live = domain is request.app.state
+                entry, result = await judge_span(
+                    domain, obs, principal, received, relay_agents=relay_agents,
+                    instructs=instructs,
+                    standing=(
+                        functools.partial(_standing_at, enforcer.outbox, at=received)
+                        if instructs and enforcer else None
+                    ),
+                    block_seconds=enforcer.block_seconds if instructs and enforcer else None,
+                )
+                queued = entry.pop("_instruction", None)
+                if queued is not None and enforcer is not None and principal is not None:
+                    instr, instr_sha = queued
+                    enforcer.issue(
+                        instr, normalize_principal(principal), getattr(domain, "region", None),
+                        str(entry["trace_id"]), instr_sha, received,
+                    )
+                if instructs and enforcer is not None and entry.get("relayed_by"):
+                    # a later call on an instructed pair: its log line is checked
+                    log_object = obs.payload.get("gateway.log_object")
+                    if isinstance(log_object, str):
+                        enforcer.observe_call(
+                            str(entry["authenticated_principal"]),
+                            instruction_target(obs.payload),
+                            log_object,
+                            str(entry["trace_id"]),
+                        )
                 kind = "DUPLICATE" if entry.get("duplicate") else str(entry["decision"])
                 counts[kind] = counts.get(kind, 0) + 1
                 results.append(entry)
@@ -1790,6 +2264,43 @@ def create_app(
                     # a transport, not the record: built only for a listener
                     await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
         return {"spans_ingested": len(observations), "decisions": counts, "results": results}
+
+    @app.post("/v1/enforcement/acks")
+    async def enforcement_ack(request: Request) -> JSONResponse:
+        """A gateway acknowledges an instruction it applied (gateway-interface
+        section 3). Accepted only from the relay the instruction was sent to."""
+        enforcer: Enforcer | None = request.app.state.enforcer
+        if enforcer is None:
+            raise HTTPException(status_code=404, detail="no instruction targets configured")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        try:
+            with received_at(float(request.app.state.clock())):
+                out = await enforcer.acknowledge(_authenticated_principal(request), body)
+        except AckError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+        return JSONResponse(out, status_code=200)
+
+    @app.post("/v1/enforcement/lifts")
+    async def enforcement_lift(request: Request) -> JSONResponse:
+        """An operator ends a block early (ADR-0002 stage 4b). Operator credential only:
+        a relay's or agent's ingest credential is refused (403)."""
+        operator = _require_operator(request)
+        enforcer: Enforcer | None = request.app.state.enforcer
+        if enforcer is None:
+            raise HTTPException(status_code=404, detail="no instruction targets configured")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        try:
+            with received_at(float(request.app.state.clock())):
+                out = await enforcer.lift(operator, body)
+        except AckError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+        return JSONResponse(out, status_code=200)
 
     @app.post("/v1/envelopes")
     async def register_envelope(request: Request) -> dict[str, Any]:

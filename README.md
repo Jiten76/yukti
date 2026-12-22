@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 821 tests and `mypy --strict` green on every push; five governance
+**The proof.** 963 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
 real Claude models judged live through the ingest endpoint: one that stayed clean
 (the ALLOW path), and a set of ten in Sakshi where the task needed a host the
@@ -61,7 +61,7 @@ left off the allowlist: all ten tried it, Yukti denied all ten, and all ten
 reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model
 behaviour; they are not a statistical measure of how often models do this. The
-engine is covered by 821 tests, enforced by CI on every push. Direction lives in
+engine is covered by 963 tests, enforced by CI on every push. Direction lives in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
@@ -250,6 +250,43 @@ registered credential binds no envelope and is never a silent `ALLOW`.
 local demos only; it is off by default, and with it on any process can claim any
 agent's envelope.
 
+**A trusted relay can vouch for the agent behind a call.** A gateway that
+verified an agent's token before forwarding its call sends Yukti a copy with its
+own credential. The operator can register that credential as a relay for a fixed
+list of agents (`YUKTI_RELAYS="reference-gateway=agent-docs-helper|agent-trader"`,
+environment only). A copy whose `authenticated_principal` names an agent on the
+list is judged as that agent, against that agent's envelope, taint window and
+region, and the record names the relay in `relayed_by`. A copy naming any other
+agent is judged as the relay and floored at `GATE` (`relay_not_trusted_for_agent`).
+A wildcard, an empty list or a relay that has no ingest credential stops the
+server at startup. A relay can speak for every agent on its list; that is the
+trust being granted. See [ADR-0002](docs/decisions/0002-trusted-relay-and-enforcement.md).
+
+**A DENY on a relayed call can ask the gateway to contain the agent.** With
+`YUKTI_INSTRUCTION_TARGETS="reference-gateway=http://gateway:8090"` and Yukti's
+credential for that gateway in `YUKTI_INSTRUCTION_TOKEN_REFERENCE_GATEWAY`, a DENY on
+a span the gateway vouched for sends the gateway one instruction to block that agent
+from that target. Yukti blocks nothing itself. The instruction is on the evidence
+ledger before it is sent, delivery never slows `/v1/traces`, pending instructions
+survive a restart, and the gateway acknowledges at `POST /v1/enforcement/acks`. A
+refusal, a mismatched acknowledgement, or no acknowledgement within
+`YUKTI_ACK_TIMEOUT_SECONDS` (default 60) is recorded and routed to a human.
+Yukti then checks the gateway's own log, never the acknowledgement alone
+(`YUKTI_GATEWAY_LOGS`, read with a read-only identity): the call that triggered the
+DENY is recorded as `completed_before_enforcement` if it had already gone out, and a
+later call by that agent to that target that the log shows forwarded after the block
+took effect is `enforcement_bypassed`, routed to a human.
+
+**A block ends on its own.** Each instruction carries `expires_at`, 15 minutes after it
+was issued by default (`YUKTI_BLOCK_SECONDS`, 60 to 86,400). After that the gateway
+stops applying it and the next DENY on the pair issues a new one, so blocks do not pile
+up as agents grow. An operator can end one early with `POST /v1/enforcement/lifts`
+(`{"instruction_id", "reason"}`, operator credential only); the lift is recorded and
+sent to the gateway. While a block stands, Yukti also lists that agent's calls to
+that target in the gateway's own log, so a call the gateway forwarded and never copied
+to Yukti is still checked. Once a block is over and checked, its end is recorded
+(`enforcement_settled`) and it leaves the outbox.
+
 The converter is dependency-free (it parses the OTLP JSON mapping directly) and
 lives at [`yukti.integrations.opentelemetry`](src/yukti/integrations/opentelemetry/__init__.py).
 
@@ -377,7 +414,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.6.6
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.7.0
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -435,7 +472,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **821 tests (820 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **963 tests (962 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

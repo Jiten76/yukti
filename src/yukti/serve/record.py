@@ -120,6 +120,9 @@ def outcome_of(payload: dict[str, Any], pattern_names: list[str] | None) -> tupl
         return ("span_id_conflict", payload.get("decision"))
     if "ingest_error" in payload:
         return ("ingest_error",)
+    if isinstance(payload.get("enforcement_instruction"), dict):
+        # the whole instruction as sent, so an edited reason, time or span id is caught
+        return ("enforcement_instruction", json.dumps(payload["enforcement_instruction"], sort_keys=True))
     if payload.get(SESSION_FINDING_KEY):
         return (SESSION_FINDING_KEY, payload.get("principal"), payload.get("session_started_at"))
     if "decision" in payload and "matched_policies" in payload:

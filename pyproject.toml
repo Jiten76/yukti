@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yukti"
-version = "0.6.6"
+version = "0.7.0"
 description = "Open-source agent fleet governance: patterns, flows, decisions. Built for regulated industries."
 readme = "README.md"
 license = { text = "Apache-2.0" }
