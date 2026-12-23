@@ -292,40 +292,40 @@ def test_e4_resent_span_issues_no_second_instruction(
 # ── E5: off the ingest path, retried, and kept across a restart ─────────────
 
 
-def test_e5_unreachable_gateway_does_not_delay_ingest(ledger: Path, tmp_path: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e5_unreachable_gateway_does_not_delay_ingest(ledger: Path, tmp_path: Path) -> None:
+    """Ingest and acknowledgements finish while a send to the gateway is still hanging.
+
+    Checked by order, not by a stopwatch: the hanging send must still be open when the
+    other requests have all been answered, however slow the machine is."""
+
     class Hanging(FakeGateway):
+        started = 0
+        ended = 0
+
         async def __call__(self, url: str, token: str, instruction: dict[str, Any]) -> int | None:
-            self.calls.append((url, token, instruction))
-            await asyncio.sleep(30)
+            self.started += 1
+            try:
+                await asyncio.sleep(30)
+            finally:
+                self.ended += 1  # also reached if the engine gives up on the send
             return None
 
-    def timed(gw: FakeGateway, tag: str) -> tuple[float, int]:
-        monkeypatch.setenv("YUKTI_EVIDENCE_PATH", str(tmp_path / f"{tag}.jsonl"))
-        c = _app(gw, Clock(), loop=True, outbox_path=tmp_path / f"{tag}.outbox.jsonl")
-        try:
-            first = _send(c, _deny("50" * 16))  # warm the path
-            deadline = time.monotonic() + 5
-            while not gw.calls and time.monotonic() < deadline:
-                time.sleep(0.02)  # the delivery loop is now busy with the gateway
-            assert gw.calls
-            spans = [_deny(f"{i:02x}" * 16, host=f"h{i}.example") for i in range(1, 21)]
-            t = time.perf_counter()
-            for s in spans:
-                assert _send(c, s)["decision"] == "DENY"
-            elapsed = time.perf_counter() - t
-            # an acknowledgement is not held up by a send in flight either
-            t = time.perf_counter()
-            ack = _ack(c, first["instruction_id"], f"2026/12/21/{'50' * 16}.json")
-            assert ack.status_code == 200 and time.perf_counter() - t < 1.0
-            return elapsed, len(gw.calls)
-        finally:
-            c.__exit__(None, None, None)
-
-    reachable, _ = timed(FakeGateway(201), "reachable")
-    hanging, calls = timed(Hanging(), "hanging")
-    assert calls == 1  # still stuck on the first send, and ingest went on regardless
-    assert hanging < reachable * 3 + 0.5, (hanging, reachable)
+    gw = Hanging()
+    c = _app(gw, Clock(), loop=True, outbox_path=tmp_path / "outbox.jsonl")
+    try:
+        first = _send(c, _deny("50" * 16))
+        deadline = time.monotonic() + 20
+        while not gw.started and time.monotonic() < deadline:
+            time.sleep(0.02)  # the delivery loop is now busy with the gateway
+        assert gw.started
+        for i in range(1, 21):
+            assert _send(c, _deny(f"{i:02x}" * 16, host=f"h{i}.example"))["decision"] == "DENY"
+        # an acknowledgement is not held up by a send in flight either
+        ack = _ack(c, first["instruction_id"], f"2026/12/21/{'50' * 16}.json")
+        assert ack.status_code == 200
+        assert gw.ended == 0  # nothing above waited for a send to finish
+    finally:
+        c.__exit__(None, None, None)
 
 
 def test_e5_delivered_once_the_gateway_returns(

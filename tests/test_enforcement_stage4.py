@@ -21,8 +21,8 @@ X5 and X7 (the gateway honours ``expires_at`` and the lift) are gateway tests, i
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -405,38 +405,42 @@ def test_x6_refused_lift_goes_to_a_human(ledger: Path) -> None:
 # X8 ─────────────────────────────────────────────────────────────────────────
 
 
-class SlowForOne:
-    """Delivers at once, except one instruction, whose gateway takes ``delay`` seconds."""
+class HeldForOne:
+    """Delivers at once, except one instruction, whose gateway does not answer until
+    another instruction has been delivered (or 10 seconds pass)."""
 
-    def __init__(self, delay: float) -> None:
-        self.delay = delay
-        self.slow: str | None = None
-        self.started: dict[str, float] = {}
-        self.finished: dict[str, float] = {}
+    def __init__(self) -> None:
+        self.held: str | None = None
+        self.events: list[tuple[str, str]] = []
+        self.other_delivered = asyncio.Event()
 
     async def __call__(self, url: str, token: str, instruction: dict[str, Any]) -> int | None:
         iid = str(instruction["instruction_id"])
-        self.started[iid] = time.monotonic()
-        if iid == self.slow:
-            await asyncio.sleep(self.delay)
-        self.finished[iid] = time.monotonic()
+        self.events.append(("sent", iid))
+        if iid == self.held:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.other_delivered.wait(), 10)
+        else:
+            self.other_delivered.set()
+        self.events.append(("answered", iid))
         return 201
 
 
 def test_x8_a_gateway_that_does_not_answer_does_not_delay_others(ledger: Path) -> None:
-    sender = SlowForOne(1.0)
+    sender = HeldForOne()
     c = _app(sender, Clock(), gateway_log_readers={"reference-gateway": FakeLog()},  # type: ignore[arg-type]
              block_seconds=BLOCK)
     try:
-        slow = str(_send(c, _deny("f1" * 16, host="slow.corp.example"))["instruction_id"])
-        fast = str(_send(c, _deny("f2" * 16, host="fast.corp.example"))["instruction_id"])
-        sender.slow = slow
+        held = str(_send(c, _deny("f1" * 16, host="slow.corp.example"))["instruction_id"])
+        other = str(_send(c, _deny("f2" * 16, host="fast.corp.example"))["instruction_id"])
+        sender.held = held
         _step(c)
     finally:
         c.__exit__(None, None, None)
-    # measured: the fast instruction is delivered while the slow gateway is still waiting
-    assert sender.finished[fast] - sender.started[slow] < 0.5
-    assert sender.finished[slow] - sender.started[slow] >= 1.0
+    # the other instruction is sent and answered while the first is still waiting
+    assert sender.events == [
+        ("sent", held), ("sent", other), ("answered", other), ("answered", held),
+    ]
 
 
 # X9 ─────────────────────────────────────────────────────────────────────────

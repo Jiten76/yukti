@@ -281,19 +281,26 @@ def test_r4_a_call_is_reported_once_however_often_it_is_listed(store_filters: bo
 
 
 def test_r5_slow_instruction_does_not_hold_up_one_issued_later() -> None:
-    delivered: dict[str, float] = {}
+    """The later instruction is delivered while the earlier one's log read is still open.
 
-    async def sender(url: str, token: str, body: dict[str, Any]) -> int | None:
-        delivered.setdefault(body["instruction_id"], time.time())
-        return 201
+    The read is held until that delivery happens, so this checks order, not speed."""
 
-    async def slow_reader(key: str) -> tuple[dict[str, Any] | None, str | None]:
-        await asyncio.sleep(1.0)
-        return None, "slow store"
+    async def run() -> None:
+        reading, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        later: list[str] = []
 
-    e, _ = _enforcer(time.time, sender=sender, readers={"gw": slow_reader}, relays=("gw", "gw2"))
+        async def sender(url: str, token: str, body: dict[str, Any]) -> int | None:
+            if body["instruction_id"] in later:
+                delivered.set()
+            return 201
 
-    async def run() -> float:
+        async def held_reader(key: str) -> tuple[dict[str, Any] | None, str | None]:
+            reading.set()
+            await release.wait()
+            return None, "slow store"
+
+        e, _ = _enforcer(time.time, sender=sender, readers={"gw": held_reader},
+                         relays=("gw", "gw2"))
         a = _instr(1, time.time())
         e.issue(a, "gw", None, "tr", "s", time.time())
         await e.step()
@@ -301,18 +308,20 @@ def test_r5_slow_instruction_does_not_hold_up_one_issued_later() -> None:
         for n in range(8):
             e.observe_call("agent-a", "api.example", f"later-{n}", "t")
         task = asyncio.create_task(e.run(interval=0.05))
-        await asyncio.sleep(0.2)
-        b = _instr(2, time.time(), principal="agent-b", target="other.example")
-        t_issue = time.time()
-        e.issue(b, "gw2", None, "tr", "s", t_issue)
-        while b["instruction_id"] not in delivered and time.time() - t_issue < 15:
-            await asyncio.sleep(0.02)
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-        return delivered.get(b["instruction_id"], float("inf")) - t_issue
+        try:
+            await asyncio.wait_for(reading.wait(), 10)
+            b = _instr(2, time.time(), principal="agent-b", target="other.example")
+            later.append(b["instruction_id"])
+            e.issue(b, "gw2", None, "tr", "s", time.time())
+            # times out only if the held read is blocking the later delivery
+            await asyncio.wait_for(delivered.wait(), 10)
+        finally:
+            release.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
-    assert asyncio.run(run()) < 0.5
+    asyncio.run(run())
 
 
 def test_r6_lift_of_a_settled_block_after_recovery_is_409() -> None:

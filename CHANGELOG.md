@@ -9,6 +9,12 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   the verdicts are real, but the engine judges a run's actions after the agent has
   finished, not while it acts. The wording now says so. Older changelog entries keep
   their original text. No code behaviour changed.
+- Test fix: three enforcement tests could fail on a slow or paused machine although the
+  engine was right. One (E5) expected a single delivery attempt, which held only if 21
+  requests finished before the next delivery pass; two (R5, X8) had a half-second limit.
+  They now check the order of events. The engine is unchanged.
+- The README number gate names the failing tests when its run of the suite is not green.
+  It used to print only the count, and on 2026-12-23 that hid which test had failed.
 
 ## [0.7.1] - 2026-12-22
 

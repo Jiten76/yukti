@@ -63,9 +63,15 @@ def suite_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def failure_report(out: str) -> str:
+    """The tests pytest says failed, then the end of its output with the tracebacks."""
+    named = [ln for ln in out.splitlines() if re.match(r"(FAILED|ERROR) ", ln)]
+    return "\n".join([*(named or ["(pytest named no failing test)"]), "", out[-6000:]])
+
+
 def run_suite() -> dict[str, int]:
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", str(TESTS), "-q"],
+        [sys.executable, "-m", "pytest", str(TESTS), "-q", "-rfE", "--tb=short"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -90,9 +96,11 @@ def run_suite() -> dict[str, int]:
 
     failed = counts["failed"] + counts["error"] + counts["errors"]
     if failed or proc.returncode not in (0,):
+        # Name what failed. This run can fail when the CI test step just passed (an
+        # intermittent test), and then this output is the only record of which one.
         sys.exit(
             "number gate: suite is not green, cannot certify README numbers "
-            f"(exit {proc.returncode}): {summary.strip()}"
+            f"(exit {proc.returncode}): {summary.strip()}\n{failure_report(out)}"
         )
 
     counts["_collected"] = (

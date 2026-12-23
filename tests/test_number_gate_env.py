@@ -59,3 +59,20 @@ def test_run_suite_counts_the_same_with_or_without_a_tag_env(
     tagged = gate.run_suite()
     assert tagged == plain and plain["skipped"] == 1
     assert all(not set(TAG_ENV) & set(env) for env in seen)
+
+
+def test_a_failing_suite_is_reported_by_test_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CI on 2026-12-23: the gate said "1 failed" and not which, and it was intermittent.
+    (tmp_path / "test_x.py").write_text(
+        "def test_fine():\n    pass\n\ndef test_flaky():\n    assert 16 == 1\n"
+    )
+    gate = _gate()
+    monkeypatch.setattr(gate, "TESTS", tmp_path)
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    with pytest.raises(SystemExit) as stop:
+        gate.run_suite()
+    message = str(stop.value)
+    assert "1 failed, 1 passed" in message
+    assert "test_x.py::test_flaky" in message and "assert 16 == 1" in message
