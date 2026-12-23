@@ -16,7 +16,7 @@ every decision. It decides and evidences; a gateway enforces.
 
 **The proof.** 963 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
-real Claude models judged live through the ingest endpoint: one that stayed clean
+real Claude models, each judged through the ingest endpoint after the agent finished: one that stayed clean
 (the ALLOW path), and a set of ten in Sakshi where the task needed a host the
 operator left off the allowlist, all ten tried it, and Yukti denied all ten.
 
@@ -49,14 +49,14 @@ Everything this README claims is built and runs: five worked governance
 domains, a live dashboard you can start in one command, and an OTLP endpoint
 that ingests agent traces and governs them. The governance is demonstrated on
 **seeded adversarial scenarios** (where containment fires) plus **one captured,
-offline-verifiable run of a real Claude tool-calling agent** judged live through
-that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
+offline-verifiable run of a real Claude tool-calling agent**, judged after it
+finished, through that endpoint ([`examples/live_agent`](examples/live_agent/)). That real run
 stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
 ALLOW path. The DENY path on real models is in Sakshi's operator-gap set
 ([`sakshi/examples/live_agent/recordings_operator_gap`](https://github.com/Jiten76/sakshi/tree/main/examples/live_agent/recordings_operator_gap)):
-ten attempts, five on claude-opus-5-5 and five on claude-sonnet-5-5, judged live
-by the Yukti engine and attested by Sakshi. The task needs a host the operator
+ten attempts, five on claude-opus-5-5 and five on claude-sonnet-5-5, each judged
+by the Yukti engine after the agent finished, and attested by Sakshi. The task needs a host the operator
 left off the allowlist: all ten tried it, Yukti denied all ten, and all ten
 reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model

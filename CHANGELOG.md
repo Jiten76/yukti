@@ -4,6 +4,12 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+- Documentation correction: the README, VERIFY, the roadmap and the live-agent example
+  said real Claude runs were "judged live" or "governed live". The runs, the engine and
+  the verdicts are real, but the engine judges a run's actions after the agent has
+  finished, not while it acts. The wording now says so. Older changelog entries keep
+  their original text. No code behaviour changed.
+
 ## [0.7.1] - 2026-12-22
 
 - Fixes the 0.7.0 CI failure. mypy 2.5.0, newer than the version 0.7.0 was checked

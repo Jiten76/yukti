@@ -1,9 +1,9 @@
-# Live agent: a harness to govern a real Claude agent, live, with Yukti
+# Live agent: a harness to govern a real Claude agent's run with Yukti
 
 Every other example replays a seeded scenario. This one is built to **govern a
 real tool-calling Claude agent**: the harness runs the agent against a
-self-contained task and judges each action it takes, live, through Yukti's real
-ingest route. The model genuinely chooses what to do; **detection never depends
+self-contained task, then judges each action it took through Yukti's real ingest
+route. Judging happens after the agent finishes, not between its actions. The model genuinely chooses what to do; **detection never depends
 on that choice.** (A live session has now been captured and committed under
 `recordings/`, verifiable offline; the harness and its offline proofs are fully
 tested in CI. See **Status** below.)

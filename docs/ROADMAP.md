@@ -9,7 +9,7 @@ text lives in git history.)
 ## Next increments
 
 1. **Wider live-agent runs.** The live-agent harness is built and a real
-   tool-calling agent has been governed live and captured as an
+   tool-calling agent's run has been judged, after it finished, and captured as an
    offline-verifiable run (`examples/live_agent/`). What remains: runs that
    elicit an actual breakout, and wiring the recording's replay into CI.
 2. **SQL evidence backends.** The durable ledger is the append-only chain file;

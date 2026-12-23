@@ -123,7 +123,7 @@ Two more worth a look:
 ## Optional: an anchored live run
 
 `examples/live_agent/recordings` is a captured run of a real model-driven
-agent governed live. Its chain tip is signed with the same trust root and
+agent, judged by Yukti after the agent finished. Its chain tip is signed with the same trust root and
 published out of band:
 
 ```bash
