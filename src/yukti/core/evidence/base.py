@@ -76,6 +76,10 @@ class EvidenceStore(ABC):
     SQL / object-store backends are roadmap (see ``docs/ROADMAP.md``).
     """
 
+    async def sync(self) -> None:  # noqa: B027 - a real default, not a forgotten override
+        """Return once everything written is durable. A store with nothing to flush
+        (in memory) has nothing to wait for."""
+
     @abstractmethod
     async def write(self, record: EvidenceRecord) -> str:
         """Persist the record and return its SHA-256."""

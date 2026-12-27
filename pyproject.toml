@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yukti"
-version = "0.7.1"
+version = "0.8.0"
 description = "Open-source agent fleet governance: patterns, flows, decisions. Built for regulated industries."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -57,7 +57,10 @@ dependencies = [
 
 # Future integrations arrive with their SDKs as extras - see docs/ROADMAP.md.
 [project.optional-dependencies]
+# shared state for copies on several hosts (YUKTI_STATE_URL)
+postgres = ["psycopg[binary]>=3.2"]
 dev = [
+    "psycopg[binary]>=3.2",
     # pinned: CI installs these fresh, and a newer checker can fail an unchanged tree
     # (mypy 2.5.0 did on 0.7.0)
     "ruff==0.15.12",

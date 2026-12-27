@@ -212,6 +212,7 @@ def _mixed_run(
     )
     stats: dict[str, Any] = {"decisions": {}, "conflicts": 0, "sessions": 0, "coalesced": 0}
     n = 0
+    gap = False
     last_export: tuple[dict[str, Any], dict[str, str]] | None = None
     with TestClient(app) as c:
         for a in AGENTS:
@@ -221,11 +222,21 @@ def _mixed_run(
             clock[0] += rng.choice([0.5, 1.0, 2.0, 5.0, 45.0 if rng.random() < 0.05 else 3.0])
             if n >= spans // 2 and mode == "dataflow":
                 hitl = c.app.state.runtime.hitl  # type: ignore[attr-defined]
-                stats["coalesced"] += len(hitl._aliases)
+                stats["coalesced"] += sum(
+                    int(i.extra.get("coalesced_count", 1)) - 1
+                    for i in c.portal.call(hitl.iter_all_pending)  # type: ignore[union-attr]
+                )
                 c.post("/api/mode", headers=OPERATOR_HEADERS, json={"mode": "breakout"})
                 mode = "breakout"
                 for a in AGENTS:
                     c.post("/v1/envelopes", headers=OPERATOR_HEADERS, json=_breakout_envelope(a))
+            if n >= spans // 3 and not gap:
+                # a copy whose earlier history was lost joins: for a while no read
+                # history is complete, so egresses go to a human
+                shared = c.app.state.shared  # type: ignore[attr-defined]
+                gap = shared.db.open_scope(
+                    shared.scope, "another-copy.jsonl", gap_until=clock[0] + 120
+                )
             if n == spans // 4:
                 # mid-run re-registration: a wider sink, a new envelope digest
                 c.post("/v1/envelopes", headers=OPERATOR_HEADERS,

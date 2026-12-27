@@ -79,7 +79,10 @@ else
 fi
 
 # ── export HEAD's tracked tree (no history) ───────────────────────────────
-WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+DONE=0
+WORK="$(mktemp -d)"
+# bash 3.2 reports success after a set -u error, so only the last line sets DONE.
+trap 'rc=$?; rm -rf "$WORK"; if [[ $DONE -ne 1 && $rc -eq 0 ]]; then rc=1; fi; exit $rc' EXIT
 git archive --format=tar HEAD | tar -x -C "$WORK"
 say "exported $(git ls-files | wc -l | tr -d ' ') tracked files at $(git rev-parse --short HEAD)"
 
@@ -88,7 +91,8 @@ say "exported $(git ls-files | wc -l | tr -d ' ') tracked files at $(git rev-par
 # false-match short terms. Media is published metadata-stripped; a text term
 # cannot ride pixel data. Every text byte in the tree is still scanned.
 blocked=0
-for t in "${terms[@]}"; do
+# The +-form: bash 3.2 (a Mac's /bin/bash) calls an empty array unbound under set -u.
+for t in ${terms[@]+"${terms[@]}"}; do
   hits="$(grep -ril \
             --exclude='*.png' --exclude='*.gif' --exclude='*.jpg' \
             --exclude='*.jpeg' --exclude='*.ico' --exclude='*.woff' \
@@ -228,3 +232,4 @@ fi
 echo
 echo "  This script pushed NOTHING."
 hr
+DONE=1

@@ -356,11 +356,28 @@ def test_r9_replay_reproduces_relayed_decisions_without_relay_config(
     monkeypatch.delenv("YUKTI_RELAYS", raising=False)
     inputs = [r for r in _records(ledger) if "ingest_input" in r.get("payload", {})]
     assert len(inputs) == 3
-    assert all(
-        r["payload"]["ingest_input"]["relay_agents"] == ["agent-docs-helper", "agent-trader"]
-        for r in inputs
-    )
+    # each input says whether the relay could speak for the agent it names, no more: the
+    # third names an agent outside the relay's list
+    assert [r["payload"]["ingest_input"]["relay_agents"] for r in inputs] == [
+        ["agent-docs-helper"], ["agent-docs-helper"], []]
     assert replay_main(str(ledger)) == 0
+
+
+def test_an_event_does_not_grow_with_the_number_of_agents(
+    ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes = []
+    for n in (2, 2_000):
+        path = tmp_path / f"{n}.jsonl"
+        monkeypatch.setenv("YUKTI_EVIDENCE_PATH", str(path))
+        c = _app(relays={"reference-gateway": [f"agent-{i}" for i in range(n)]})
+        try:
+            _one(c, GATEWAY_TOKEN, _copy("ab" * 16, "agent-1", tool="t", capability="c",
+                                         target="x.internal"))
+        finally:
+            c.__exit__(None, None, None)
+        sizes.append(path.stat().st_size)
+    assert abs(sizes[1] - sizes[0]) < 200
 
 
 def test_r9_replay_fails_if_the_recorded_relay_set_is_altered(
@@ -372,8 +389,7 @@ def test_r9_replay_fails_if_the_recorded_relay_set_is_altered(
         target="notes.app.internal",
     ))
     text = ledger.read_text().replace(
-        '"relay_agents": ["agent-docs-helper", "agent-trader"]',
-        '"relay_agents": ["agent-docs-helper", "agent-notes-reader", "agent-trader"]',
+        '"relay_agents": []', '"relay_agents": ["agent-notes-reader"]',
     )
     assert text != ledger.read_text()
     ledger.write_text(text)

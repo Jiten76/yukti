@@ -122,6 +122,7 @@ def test_regional_ledgers_load_bounded(tmp_path: Path) -> None:
     _regional_evidence(first, config, "eu", StateLimits(evidence_window=10_000))
     for i in range(60):
         asyncio.run(first.evidence.write(_record(i)))
+    first.evidence.close()  # one writer at a time: the first server has stopped
     second = SimpleNamespace(evidence=None)
     _regional_evidence(second, config, "eu", StateLimits(evidence_window=7))
     assert len(second.evidence._records) <= 7

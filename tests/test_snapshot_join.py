@@ -154,3 +154,22 @@ def test_join_can_be_switched_off(tmp_path: Path) -> None:
     log = _snapshot(private, out, bare.as_uri(), {**env, "JOIN_ORPHANED_RELEASES": "0"})
     assert "tags still NOT reachable" in log and "v0.1.0" in log
     assert len(_git(out, env, "log", "-1", "--format=%P").split()) == 1
+
+
+def test_a_snapshot_that_stops_early_does_not_report_success(tmp_path: Path) -> None:
+    """bash 3.2 exits 0 after an unbound variable; the script must not pass that on."""
+    env = _env(tmp_path)
+    script = SCRIPT.read_text()
+    marker = "# ── HARD SAFETY GATE"
+    assert script.count(marker) == 1
+    private = tmp_path / "broken"
+    (private / "scripts").mkdir(parents=True)
+    broken = private / "scripts" / "make-public-snapshot.sh"
+    broken.write_text(script.replace(marker, ': "$no_such_variable"\n' + marker))
+    _git(private, env, "init", "-q", "-b", "main")
+    _commit(private, env, "a.txt", "x")
+    r = subprocess.run(
+        ["bash", str(broken), str(tmp_path / "out")], cwd=private, env=env, capture_output=True
+    )
+    assert r.returncode != 0
+    assert not (tmp_path / "out").exists()

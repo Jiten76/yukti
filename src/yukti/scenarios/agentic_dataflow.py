@@ -60,7 +60,7 @@ Deterministic and synthetic, like the rest of the scenarios package.
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -247,6 +247,25 @@ def propagate_read_taint(observations: list[Observation]) -> list[Observation]:
     return out
 
 
+def _labels(o: Observation) -> list[str]:
+    labels = o.payload.get("data_labels")
+    return [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+
+
+def run_key(o: Observation) -> str:
+    """The run an observation belongs to (see :func:`_run_key`)."""
+    return _run_key(o)
+
+
+def is_egress(o: Observation) -> bool:
+    return _is_egressing(o)
+
+
+def read_labels(o: Observation) -> list[str]:
+    """The data classes this observation READS (none for an egress)."""
+    return [] if _is_egressing(o) else _labels(o)
+
+
 class PrincipalTaintStore:
     """Read-taint state that outlives one ingest request (review criteria SC3, SC8, I2).
 
@@ -267,7 +286,9 @@ class PrincipalTaintStore:
     it is tombstoned for one window (``max_tombstones``, LRU), and its egress in
     that time is marked ``provenance_unverifiable`` so the caller floors it at
     GATE rather than ALLOWing an egress whose read history it no longer holds.
-    After one window any read it held would have expired anyway.
+    After one window any read it held would have expired anyway. Past
+    ``max_tombstones`` the store no longer knows WHO it forgot, so for one window the
+    egress of every principal it holds nothing for is marked the same way.
 
     Not covered (stated limits): taint does not cross principals (principal A
     reads, principal B egresses stays ALLOW); that needs data-identity lineage
@@ -292,6 +313,9 @@ class PrincipalTaintStore:
         self._reads: OrderedDict[str, dict[str, tuple[float, str]]] = OrderedDict()
         # principal -> evicted at; order = eviction time
         self._tombstones: OrderedDict[str, float] = OrderedDict()
+        # until this time SOME principal's history was dropped without a tombstone,
+        # so no unknown principal can be shown to be clean
+        self._gap_until = float("-inf")
 
     def __len__(self) -> int:
         return len(self._reads)
@@ -307,6 +331,28 @@ class PrincipalTaintStore:
             if at >= now - self.window:
                 break
             del self._tombstones[key]
+
+    def held(self, principal: str) -> dict[str, tuple[float, str]]:
+        """The principal's unexpired reads as this store holds them now."""
+        since = self._clock() - self.window
+        return {c: v for c, v in self._reads.get(principal, {}).items() if v[0] >= since}
+
+    @staticmethod
+    def stamp(
+        o: Observation, reads: Mapping[str, tuple[float, str]], incomplete: bool
+    ) -> Observation:
+        """``o`` with the taint its principal carries, from a read history held
+        elsewhere (the shared state, or a replayed input's record of it)."""
+        if not _is_egressing(o):
+            return o
+        extra: dict[str, Any] = {
+            **o.extra,
+            "carried_data_classes": sorted(set(reads) | set(_labels(o))),
+            "carried_from_runs": sorted({run for _, run in reads.values() if run}),
+        }
+        if incomplete:
+            extra["provenance_unverifiable"] = True
+        return replace(o, extra=extra)
 
     def apply(self, o: Observation, principal: str) -> Observation:
         """Fold ``o`` into the principal's windowed taint and return it with
@@ -328,7 +374,9 @@ class PrincipalTaintStore:
                 "carried_data_classes": sorted(set(reads) | set(labels)),
                 "carried_from_runs": sorted({run for _, run in reads.values() if run}),
             }
-            if principal in self._tombstones:
+            if principal in self._tombstones or (
+                now < self._gap_until and principal not in self._reads
+            ):
                 extra["provenance_unverifiable"] = True
             return replace(o, extra=extra)
         if labels:
@@ -343,6 +391,7 @@ class PrincipalTaintStore:
                 self._tombstones[oldest] = now
                 while len(self._tombstones) > self.max_tombstones:
                     self._tombstones.popitem(last=False)
+                    self._gap_until = now + self.window
         return o
 
 

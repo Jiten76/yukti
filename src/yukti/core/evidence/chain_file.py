@@ -43,8 +43,12 @@ appended twice and never skipped. ``list_by_trace`` / ``iter_all`` /
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import hashlib
 import json
 import os
+import time
 import weakref
 from collections.abc import Iterator
 from dataclasses import asdict
@@ -66,13 +70,24 @@ from yukti.core.evidence.regional import genesis_for, region_genesis
 _GENESIS = "0" * 64
 
 
+class LedgerInUseError(RuntimeError):
+    """Another process is writing this ledger, or it changed while being opened. Two
+    writers would each extend the same entry and break the chain, so the second one is
+    refused before it writes anything."""
+
+
+class LedgerFlushError(RuntimeError):
+    """The disk did not confirm a flush. What reached it is unknown, so this store
+    accepts nothing more until the server restarts and re-reads the file."""
+
+
 def _record_to_dict(record: EvidenceRecord) -> dict[str, Any]:
     doc = asdict(record)
     doc["tier"] = record.tier.value
     return doc
 
 
-def _record_from_dict(doc: dict[str, Any]) -> EvidenceRecord:
+def record_from_dict(doc: dict[str, Any]) -> EvidenceRecord:
     return EvidenceRecord(
         sha256=str(doc.get("sha256", "")),
         trace_id=str(doc.get("trace_id", "")),
@@ -116,6 +131,7 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         max_index: int | None = None,
         bloom_bits: int = 1 << 24,
         region: str | None = None,
+        exclusive: bool = False,
     ) -> None:
         super().__init__(
             redact_secrets=redact_secrets,
@@ -124,6 +140,14 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
             max_records=max_index,
         )
         self.path = Path(path)
+        #: sha256 and size of a half-written last line set aside at open, if any
+        self.torn_tail: dict[str, Any] | None = None
+        self._written = 0  # lines handed to the OS
+        self._synced = 0  # of those, lines known to be on disk
+        self._syncing: asyncio.Task[None] | None = None
+        self._flush_failed = False
+        self._closed = False
+        self._lock_finalizer: weakref.finalize[[int], ChainFileEvidenceStore] | None = None
         #: the region this chain belongs to (criterion SC7); ``None`` is the
         #: single-region ledger, whose chain starts from the all-zero genesis
         self.region = region
@@ -143,10 +167,14 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
         #: those cost about a fifth of ingest)
         self._fd: int | None = None
         self._fd_finalizer: weakref.finalize[[int], ChainFileEvidenceStore] | None = None
+        if exclusive:
+            self._acquire()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._load()
+
+    def _load(self) -> None:
         if self.path.exists():
             self._replay()
-        else:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
 
     _BLOOM_K = 7
 
@@ -171,7 +199,7 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
                 if needle not in line:
                     continue
                 try:
-                    record = _record_from_dict(json.loads(line)["record"])
+                    record = record_from_dict(json.loads(line)["record"])
                 except (KeyError, ValueError):
                     continue
                 if record.sha256 == sha:
@@ -183,23 +211,125 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
             return True
         return self._bloom_maybe(sha) and self._scan_for(sha) is not None
 
+    def _open(self) -> int:
+        fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        self._fd = fd
+        self._fd_finalizer = weakref.finalize(self, os.close, fd)
+        return fd
+
+    def _acquire(self) -> None:
+        """Become this ledger's only writer (an OS lock, released when the process
+        ends however it ends), then set aside a half-written last line.
+
+        A crash or power cut can leave part of one line at the end. That record was
+        never confirmed to anyone (see :meth:`sync`), so its bytes are moved to a file
+        beside the ledger, never deleted, and the chain continues from the last whole
+        line. Anything unreadable earlier in the file still stops the server."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # a file of its own, so a ledger with nothing to record is not created
+        lock = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(lock)
+            raise LedgerInUseError(
+                f"{self.path} is already in use by another server; give every copy its "
+                "own ledger file (they share state, never a ledger)"
+            ) from exc
+        self._lock_finalizer = weakref.finalize(self, os.close, lock)
+        if not self.path.exists():
+            return
+        fd = self._open()
+        size = os.fstat(fd).st_size
+        if size == 0 or os.pread(fd, 1, size - 1) == b"\n":
+            return
+        start, tail = size, b""
+        while start > 0 and b"\n" not in tail:
+            step = min(65_536, start)
+            start -= step
+            tail = os.pread(fd, step, start) + tail
+        cut = tail.rfind(b"\n") + 1
+        start, tail = start + cut, tail[cut:]
+        try:
+            json.loads(tail)["entry_sha256"]
+        except (KeyError, TypeError, ValueError):
+            digest = hashlib.sha256(tail).hexdigest()
+            aside = self.path.with_name(f"{self.path.name}.torn-{int(time.time())}-{digest[:8]}")
+            with aside.open("xb") as fh:
+                fh.write(tail)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.ftruncate(fd, start)
+            self.torn_tail = {"bytes": len(tail), "sha256": digest, "kept_as": aside.name}
+        else:
+            os.write(fd, b"\n")  # a whole line that only lost its newline
+        os.fsync(fd)
+
+    async def sync(self) -> None:
+        """Return once every record written so far is on disk. Callers waiting at the
+        same time share one flush, so the cost is per batch, not per record."""
+        target = self._written
+        while self._synced < target:
+            if self._flush_failed:
+                raise LedgerFlushError(f"{self.path}: an earlier flush failed")
+            if self._syncing is None:
+                self._syncing = asyncio.create_task(self._flush())
+            await asyncio.shield(self._syncing)
+
+    async def _flush(self) -> None:
+        fd, upto = self._fd, self._written
+        try:
+            if fd is not None:
+                await asyncio.to_thread(os.fsync, fd)
+            self._synced = upto
+        except OSError as exc:
+            self._flush_failed = True
+            raise LedgerFlushError(f"{self.path}: {exc}") from exc
+        finally:
+            self._syncing = None
+
     def _append(self, data: bytes) -> None:
         """Append one whole ledger line with unbuffered writes (O_APPEND, so every
         write lands at the current end of the file even if it grew elsewhere)."""
-        if self._fd is None:
-            self._fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-            self._fd_finalizer = weakref.finalize(self, os.close, self._fd)
+        if self._flush_failed:
+            raise LedgerFlushError(f"{self.path}: an earlier flush failed")
+        if self._closed:
+            # reopening here would write without the lock
+            raise LedgerInUseError(f"{self.path} was closed by this server")
+        fd = self._fd if self._fd is not None else self._open()
         view = memoryview(data)
-        while view:
-            written = os.write(self._fd, view)
-            view = view[written:]
+        try:
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        except OSError:
+            # part of a line may be on the file; another append would corrupt it
+            self._flush_failed = True
+            raise
+        self._written += 1
 
     def close(self) -> None:
-        """Close the append descriptor (reopened on the next write)."""
+        """Close the append descriptor (reopened on the next write). An exclusive store
+        also gives up its lock, so it refuses any later write."""
+        if self._lock_finalizer is not None:
+            self._closed = True
+            self._lock_finalizer()
+        self._release_fd()
+
+    def _release_fd(self) -> None:
         if self._fd_finalizer is not None:
             self._fd_finalizer()
         self._fd = None
         self._fd_finalizer = None
+
+    def scan(self) -> Iterator[EvidenceRecord]:
+        """Every record in the file, oldest first, one at a time (not the window)."""
+        if not self.path.exists():
+            return
+        with self.path.open() as fh:
+            for line in fh:
+                if line.strip():
+                    yield record_from_dict(json.loads(line)["record"])
 
     async def read(self, sha256: str) -> EvidenceRecord | None:
         record = self._records.get(sha256)
@@ -220,7 +350,7 @@ class ChainFileEvidenceStore(InMemoryEvidenceStore):
                     continue
                 try:
                     entry = json.loads(line)
-                    record = _record_from_dict(entry["record"])
+                    record = record_from_dict(entry["record"])
                     if self._tip == self._genesis and str(entry["prev_entry"]) != self._genesis:
                         raise ValueError(
                             f"chain does not start from the "
@@ -333,13 +463,19 @@ def verify_chain_file(path: str | Path, region: str | None = None) -> tuple[int,
     (``<root>/<region>/ledger.jsonl``). A single-region ledger starts from the
     all-zero genesis, as every ledger before regions did. A line moved in from
     another region's chain breaks this one.
+
+    A ledger cut into segments (:mod:`yukti.core.evidence.segments`) is walked whole:
+    every sealed segment, checked against the spine, then the open one. A segment that
+    is on neither this disk nor the configured storage is a problem.
     """
+    from yukti.core.evidence.segments import SegmentError, ledger_lines
+
     path = Path(path)
     problems: list[str] = []
     count = 0
-    prev, _ = genesis_for(path, region)
-    with path.open() as fh:
-        for line_no, line in enumerate(fh, start=1):
+    try:
+        prev, _ = genesis_for(path, region)
+        for where, line in ledger_lines(path):
             if not line.strip():
                 continue
             try:
@@ -349,23 +485,25 @@ def verify_chain_file(path: str | Path, region: str | None = None) -> tuple[int,
                 claimed_entry = str(entry["entry_sha256"])
                 claimed_prev = str(entry["prev_entry"])
             except (KeyError, ValueError) as exc:
-                problems.append(f"line {line_no}: unreadable ({exc})")
+                problems.append(f"{where}: unreadable ({exc})")
                 prev = ""
                 continue
             if claimed_prev != prev:
                 problems.append(
-                    f"line {line_no}: chain broken - prev_entry does not match "
+                    f"{where}: chain broken - prev_entry does not match "
                     f"the previous line's entry hash (deleted/reordered line?)"
                 )
             expected_entry = _entry_sha(doc, claimed_prev)
             if claimed_entry != expected_entry:
-                problems.append(f"line {line_no}: entry hash mismatch (edited line?)")
-            record = _record_from_dict(doc)
+                problems.append(f"{where}: entry hash mismatch (edited line?)")
+            record = record_from_dict(doc)
             expected_address = EvidenceStore.content_address(record)
             if record.sha256 != expected_address:
-                problems.append(f"line {line_no}: record content-address mismatch (edited record?)")
+                problems.append(f"{where}: record content-address mismatch (edited record?)")
             prev = claimed_entry
             count += 1
+    except SegmentError as exc:
+        problems.append(str(exc))
     return count, problems
 
 
@@ -382,19 +520,18 @@ def tip_of(path: str | Path, region: str | None = None) -> str:
     A regional chain is recomputed from its region's genesis (see
     :func:`verify_chain_file`), so its tip commits to the region name too.
     """
+    from yukti.core.evidence.segments import ledger_lines
+
     path = Path(path)
-    if not path.exists():
-        return region_genesis(region) if region is not None else _GENESIS
     prev, _ = genesis_for(path, region)
-    with path.open() as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-                _check_line_keys(entry)
-                doc = entry["record"]
-            except (KeyError, ValueError):
-                break
-            prev = _entry_sha(doc, prev)
+    for _, line in ledger_lines(path):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+            _check_line_keys(entry)
+            doc = entry["record"]
+        except (KeyError, ValueError):
+            break
+        prev = _entry_sha(doc, prev)
     return prev

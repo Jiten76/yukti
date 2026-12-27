@@ -42,6 +42,7 @@ from yukti import __version__
 from yukti.core.clock import received_at
 from yukti.core.evidence.base import EvidenceRecord, EvidenceTier
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
+from yukti.core.evidence.segments import SegmentError, ledger_lines, spine_path
 from yukti.core.policy.base import Decision
 from yukti.scenarios.breakout import envelope_digest, envelope_from_dict
 from yukti.serve.record import (
@@ -110,24 +111,26 @@ def resolve_ledger(path: str | Path) -> Path:
                 f"{p}: expected exactly one *ledger.jsonl in the pack, found {len(found)}"
             )
         return found[0]
-    if not p.is_file():
+    if not p.is_file() and not spine_path(p).is_file():
         raise Unreplayable(f"{p}: no such ledger")
     return p
 
 
 def _records(path: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    with path.open() as fh:
-        for line_no, line in enumerate(fh, start=1):
+    try:
+        for where, line in ledger_lines(path):
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)["record"]
             except (KeyError, ValueError) as exc:
-                raise Unreplayable(f"{path}:{line_no}: unreadable ledger line ({exc})") from exc
+                raise Unreplayable(f"{path}: {where}: unreadable ledger line ({exc})") from exc
             if not isinstance(rec, dict) or not isinstance(rec.get("payload"), dict):
-                raise Unreplayable(f"{path}:{line_no}: ledger line holds no record")
+                raise Unreplayable(f"{path}: {where}: ledger line holds no record")
             out.append(rec)
+    except SegmentError as exc:
+        raise Unreplayable(f"{path}: {exc}") from exc
     return out
 
 

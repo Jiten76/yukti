@@ -109,6 +109,10 @@ def genesis_for(path: str | Path, region: str | None = None) -> tuple[str, str |
 
 
 def _first_prev(path: Path) -> str | None:
+    from yukti.core.evidence.segments import read_spine
+
+    if spine := read_spine(path):
+        return str(spine[0]["from"])
     if not path.exists():
         return None
     with path.open() as fh:
@@ -137,12 +141,16 @@ def parse_principal_regions(raw: str) -> dict[str, str]:
 
 def regional_ledgers(root: str | Path) -> dict[str, Path]:
     """Every ``<root>/<region>/ledger.jsonl``, by region name."""
+    from yukti.core.evidence.segments import spine_path
+
     root = Path(root)
     out: dict[str, Path] = {}
     if not root.is_dir():
         return out
     for d in sorted(root.iterdir()):
-        if d.is_dir() and d.name != ROOTS_DIR and (d / LEDGER_NAME).exists():
+        if d.is_dir() and d.name != ROOTS_DIR and (
+            (d / LEDGER_NAME).exists() or spine_path(d / LEDGER_NAME).exists()
+        ):
             out[check_region(d.name)] = d / LEDGER_NAME
     return out
 
@@ -150,19 +158,19 @@ def regional_ledgers(root: str | Path) -> dict[str, Path]:
 def _entry_hashes(path: Path) -> list[tuple[str, float]]:
     """Recomputed entry hash and record timestamp of every line, in order."""
     from yukti.core.evidence.chain_file import _entry_sha
+    from yukti.core.evidence.segments import ledger_lines
 
     prev, _ = genesis_for(path)
     out: list[tuple[str, float]] = []
-    with path.open() as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            try:
-                doc = json.loads(line)["record"]
-            except (KeyError, ValueError):
-                break
-            prev = _entry_sha(doc, prev)
-            out.append((prev, float(doc.get("timestamp", 0.0))))
+    for _, line in ledger_lines(path):
+        if not line.strip():
+            continue
+        try:
+            doc = json.loads(line)["record"]
+        except (KeyError, ValueError):
+            break
+        prev = _entry_sha(doc, prev)
+        out.append((prev, float(doc.get("timestamp", 0.0))))
     return out
 
 

@@ -24,7 +24,9 @@ until it is).
 from __future__ import annotations
 
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -122,10 +124,11 @@ def build(out_dir: Path) -> list[tuple[str, str]]:
     from yukti.serve.api import create_app
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    ledger = out_dir / "ledger.jsonl"
-    if ledger.exists():
-        ledger.write_text("")  # rebuilt from scratch: same bytes every time
-    saved = {k: os.environ.get(k) for k in ("YUKTI_MODE", "YUKTI_EVIDENCE_PATH")}
+    # built in an empty folder, so no state from an earlier build: same bytes every time
+    scratch = tempfile.TemporaryDirectory()
+    ledger = Path(scratch.name) / "ledger.jsonl"
+    saved = {k: os.environ.get(k) for k in ("YUKTI_MODE", "YUKTI_EVIDENCE_PATH", "YUKTI_STATE_PATH")}
+    os.environ.pop("YUKTI_STATE_PATH", None)
     os.environ["YUKTI_MODE"] = "dataflow"
     os.environ["YUKTI_EVIDENCE_PATH"] = str(ledger)
     try:
@@ -150,7 +153,9 @@ def build(out_dir: Path) -> list[tuple[str, str]]:
                 r = c.post("/v1/traces", json=_export(*spans), headers={"Authorization": f"Bearer {tok}"})
                 r.raise_for_status()
                 decisions += [(x["trace_id"], x["decision"]) for x in r.json()["results"]]
+        shutil.copyfile(ledger, out_dir / "ledger.jsonl")
     finally:
+        scratch.cleanup()
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)

@@ -2,7 +2,7 @@
 
 - **Status:** accepted 2026-12-21 with the recommended answers to D1 to D3 (log check
   in Yukti, GW-04 moved to `agent-notes-reader`, 0.7.0 after stage 2). Stages 1 to 4
-  implemented on branch `feat/relay-and-enforcement` (version 0.7.0, not released);
+  implemented on branch `feat/relay-and-enforcement` (released in 0.7.1);
   stage 4 approved by the owner 2026-12-22.
 - **Date:** 2026-12-21
 - **Context owner:** J. Joshii

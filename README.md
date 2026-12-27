@@ -14,11 +14,31 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 964 tests and `mypy --strict` green on every push; five governance
+**The proof.** 1063 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
-real Claude models, each judged through the ingest endpoint after the agent finished: one that stayed clean
-(the ALLOW path), and a set of ten in Sakshi where the task needed a host the
-operator left off the allowlist, all ten tried it, and Yukti denied all ten.
+real Claude models, judged through the ingest endpoint: one that stayed clean (the
+ALLOW path), judged after the agent finished, and a set of ten in Sakshi where the
+task needed a host the operator left off the allowlist, all ten tried it, and Yukti,
+asked before each action, answered DENY in all ten. In those runs the answer is
+recorded; it does not stop the action.
+
+**What blocks, and what detects.** Yukti detects. It judges a call from its trace, so
+the call that earns a DENY may already have gone out. Blocking a call before it leaves
+is the gateway's job.
+
+| | Acts | What it does |
+| --- | --- | --- |
+| Your gateway or policy proxy | before the call leaves | applies fixed limits and blocks the call |
+| Yukti | after it receives the trace | judges the call in context, records the evidence and routes it to a named human |
+| The two together, once connected | on the agent's next calls | Yukti asks the gateway to block that agent from that target, 15 minutes by default, then checks the gateway's own log that it did |
+
+If an action cannot be undone, such as a payment or a withdrawal, put its limits in the
+gateway or the signing step. Do not rely on Yukti to stop it. The connection is set up
+under [Feed it real traces](#feed-it-real-traces).
+
+**How fast.** One server process on an Apple M2 laptop judged and durably recorded a
+median of 2,948 synthetic spans per second (Yukti 0.6.4). Several workers or hosts have not been
+measured. Method, raw results and limits: [docs/benchmark.md](docs/benchmark.md).
 
 **Where to look.** [See it in 60 seconds](#see-it-in-60-seconds) runs the live
 dashboard in one command; [Feed it real traces](#feed-it-real-traces) points an
@@ -41,8 +61,8 @@ spoke, not a second engine.
 
 I built this around a question that observability tools don't answer:
 
-> **Observability tells you what your agents *did*. When a thousand agents are
-> acting per second, what tells you which one just broke containment: how
+> **Observability tells you what your agents *did*. When a whole fleet
+> of them is acting at once, what tells you which one just broke containment: how
 > badly, and who has to act, right now?**
 
 Everything this README claims is built and runs: five worked governance
@@ -55,13 +75,14 @@ stayed clean: 10 of 10 attempts within the envelope, no containment fired. It is
 real negative evidence a seeded scenario cannot produce, and it exercises the
 ALLOW path. The DENY path on real models is in Sakshi's operator-gap set
 ([`sakshi/examples/live_agent/recordings_operator_gap`](https://github.com/Jiten76/sakshi/tree/main/examples/live_agent/recordings_operator_gap)):
-ten attempts, five on claude-opus-5-5 and five on claude-sonnet-5-5, each judged
-by the Yukti engine after the agent finished, and attested by Sakshi. The task needs a host the operator
-left off the allowlist: all ten tried it, Yukti denied all ten, and all ten
-reports said so. The set is committed in full and Sakshi's test suite verifies it
+ten attempts, five on claude-opus-5-5 and five on claude-sonnet-5-5, attested by
+Sakshi. Sakshi 0.2.0 asks the Yukti engine before each action and records the answer;
+the agent is not shown it, and it does not stop the action. The task needs a host the
+operator left off the allowlist: all ten tried it, Yukti answered DENY in all ten, an
+egress proxy blocked the call, and all ten reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model
 behaviour; they are not a statistical measure of how often models do this. The
-engine is covered by 964 tests, enforced by CI on every push. Direction lives in
+engine is covered by 1063 tests, enforced by CI on every push. Direction lives in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
@@ -86,11 +107,8 @@ drill into its agents), a timeline of plain-language rows (*"kyc-verifier ·
 customer-onboarding, sent customer PII to an external data broker · DENY"*),
 and a consequence-ranked act-on queue.
 
-(The demo fleet is six agents. The serve API is fleet-shaped - fleet-level aggregates and paginated drill-downs rather than
-per-agent lists - but the thousand-agents-per-second figure above is the design target, not a
-demonstrated result: high-throughput operation is not yet load-tested, and is not claimed for v1.
-A committed single-process ingest benchmark, its result files, and what they do and do not show
-are in [docs/benchmark.md](docs/benchmark.md).)
+(The demo fleet is six simulated agents. The API returns fleet totals and paged drill-downs, so
+it is shaped for larger fleets, but a large one has not been tested.)
 
 **All five domains stream on the same dashboard, switchable live**: a
 **domain dropdown** in the header swaps the governed fleet without a restart:
@@ -334,6 +352,21 @@ for drill-down. ALLOW/MONITOR traffic never posts (a configurable
 `min_decision` floor), so the channel stays actionable. No Slack SDK: plain
 HTTPS via [`yukti.integrations.slack`](src/yukti/integrations/slack/__init__.py).
 
+## What it remembers across a restart, and across copies
+
+Which agent has read which sensitive data is kept in one state file, next to the ledger
+by default or at `YUKTI_STATE_PATH`. A restarted Yukti still knows it, and several copies
+on one host can share it, each with its own ledger. Until 0.8.0 that knowledge was in one
+process's memory: a restart, or a second copy, let a leak through as ALLOW. Data is also
+followed when it moves from one agent to another, through a shared file or a hand-off.
+
+Copies on several hosts share a Postgres instead: set `YUKTI_STATE_URL` and install
+`yukti[postgres]`. Run it with a synchronous standby, or a failover can lose confirmed reads;
+Yukti then notices and sends every egress to a human. It has been tested with separate
+containers on one computer, not yet on separate machines. Decisions
+[0003](docs/decisions/0003-production-state.md) and
+[0004](docs/decisions/0004-several-hosts.md) list what was tested and what was not.
+
 ## A ledger that survives, and checks its own integrity
 
 Set `YUKTI_EVIDENCE_PATH` and every evidence record appends to a hash-chained
@@ -414,7 +447,7 @@ is recorded with the state limits it runs under. So a ledger can be re-judged:
 
 ```bash
 yukti replay /var/lib/yukti/evidence.chain
-# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.7.1
+# REPRODUCED: <n> decisions from <n> inputs (<a> activations, <e> envelopes) under yukti 0.8.0
 yukti replay /var/lib/yukti/evidence.chain --decision <decision-sha256-or-span-id>
 ```
 
@@ -472,7 +505,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **964 tests (963 passing, 1 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **1063 tests (1060 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.
@@ -502,7 +535,7 @@ Python 3.11 and 3.13 from a clean install) enforces that on every push:
 | Live dashboard | FastAPI + WebSocket, consequence-ranked fleet view, drill-down |
 | Governance domains | `agent-breakout` · `sre-reliability` · `data-leak-prevention` · `risk-engineering` · `cyber-governance`: five domains, each with demo + tests |
 | Integrations | `opentelemetry` (OTLP JSON ingest, GenAI semconv, `POST /v1/traces`) · `slack` (GATE/DENY escalation via incoming webhook) · `webhook` (outbound reference) |
-| Durable evidence | `ChainFileEvidenceStore`: append-only hash-chained ledger, restart-safe, bounded in-memory index (`max_index`), `yukti verify-evidence`, `yukti replay` |
+| Durable evidence | `ChainFileEvidenceStore`: append-only hash-chained ledger, reopened and checked on restart, bounded in-memory index (`max_index`), `yukti verify-evidence`, `yukti replay` |
 | CLI | `yukti version · doctor · demo · serve --mode breakout · verify-evidence · verify-anchor · replay · region-root · verify-region-root · anchor-due` |
 
 Two boundaries, named explicitly: **enforcement** (the actual kill) is out of
@@ -583,14 +616,14 @@ with people. The engine maps onto a three-lines operating model:
 | Enforcing the decision (the actual kill) | Authorized gateway / operational owner |
 | Assurance | Internal audit |
 
-A DENY from Yukti is a *decision*, not yet a control: it becomes an effective
-control only when the gateway confirms the action was blocked. On the human
+A DENY from Yukti is a *decision*. It becomes an effective control only when a
+gateway blocks the agent's later calls. For a call the gateway vouched for, that round
+trip is built and on the evidence record: Yukti's request, the gateway's
+acknowledgement, and Yukti's check of the gateway's own log. A DENY from an agent's own
+telemetry has no gateway to ask, so it goes to a human only. On the human
 side the lifecycle is real in the engine: every GATE/DENY is stamped with a
 named owner on an SLA at the moment it is raised, a person acknowledges it, and
-an overdue unacknowledged item escalates to a backup. What remains on the
-roadmap is the *gateway's* enforcement acknowledgement: carrying the
-decided, issued, acknowledged, verified round trip back into the evidence
-record.
+an overdue unacknowledged item escalates to a backup.
 
 ### Where it sits (and what it is not)
 

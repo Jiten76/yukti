@@ -15,15 +15,11 @@ text lives in git history.)
 2. **SQL evidence backends.** The durable ledger is the append-only chain file;
    sqlite/Postgres arrive when query scale demands more than the in-memory
    index over it.
-3. **Enforcement acknowledgement in the evidence record.** A DENY is a decision,
-   not a control, until the enforcing gateway confirms the action was blocked.
-   Carry that round trip (decided, issued, acknowledged, verified) into the
-   evidence chain.
-4. **Detection assurance.** Measured true and false positives and negatives,
+3. **Detection assurance.** Measured true and false positives and negatives,
    detection latency, and behaviour when the telemetry pipeline itself fails.
-5. **Scale testing.** Load behaviour toward the fleet sizes the problem
-   statement names; the serve API is already fleet-shaped (aggregates,
-   pagination), but the numbers are not yet measured.
+4. **Scale testing.** One server process is measured
+   ([benchmark.md](benchmark.md)). Several workers, several hosts and large
+   fleets are not.
 
 ## Further governance domains
 

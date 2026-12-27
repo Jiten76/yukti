@@ -28,16 +28,19 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import bisect
 import functools
 import hashlib
-import hmac
 import json
 import logging
 import os
+import re
+import tempfile
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection, Mapping
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,9 +54,9 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from yukti import __version__
-from yukti.core.clock import received_at
+from yukti.core.clock import receive_clock, received_at
 from yukti.core.evidence.base import EvidenceRecord, EvidenceTier
-from yukti.core.evidence.chain_file import ChainFileEvidenceStore
+from yukti.core.evidence.chain_file import ChainFileEvidenceStore, LedgerFlushError
 from yukti.core.evidence.in_memory import InMemoryEvidenceStore
 from yukti.core.evidence.redaction import (
     DEFAULT_REDACT_KEYS,
@@ -68,6 +71,7 @@ from yukti.core.evidence.regional import (
     check_region,
     parse_principal_regions,
 )
+from yukti.core.evidence.segments import SegmentedEvidenceStore, SegmentPolicy, read_spine
 from yukti.core.flows.in_memory import InMemoryFlowTracker
 from yukti.core.hitl.base import SLA_SECONDS, Intervention, InterventionType, Priority
 from yukti.core.hitl.in_memory import InMemoryHITLBackend
@@ -88,9 +92,13 @@ from yukti.scenarios.agentic_dataflow import (
     build_dataflow_governance,
     dataflow_observations,
     is_delegation,
+    is_egress,
+    read_labels,
+    run_key,
 )
 from yukti.scenarios.breakout import (
     TaskEnvelope,
+    egress_hosts,
     envelope_digest,
     envelope_from_dict,
     envelope_to_dict,
@@ -123,6 +131,7 @@ from yukti.serve.aggregator import (
     page_flows,
     page_pending_actions,
 )
+from yukti.serve.approvals import ApprovalError, Approvers, verify_approval
 from yukti.serve.breakout import BREAKOUT_PATTERN_FAMILIES, BreakoutSimulator
 from yukti.serve.dedupe import SeenSpan, SeenSpans, payload_digest
 from yukti.serve.enforcement import (
@@ -159,6 +168,17 @@ from yukti.serve.record import (
 )
 from yukti.serve.scenario_stream import ScenarioSimulator
 from yukti.serve.sessions import SessionTracker
+from yukti.serve.shared_state import (
+    SPANS_TOGETHER,
+    SharedDomain,
+    SharedHITL,
+    SharedSeenSpans,
+    SharedSessions,
+    SharedState,
+    StateUnavailable,
+    one_request,
+    resource_holder,
+)
 
 # Rich {id, label, accent} families the dashboard tiles render. Default mode
 # mirrors the five fleet-governance families; breakout mode swaps in the five
@@ -390,6 +410,42 @@ def _result_to_dict(result: ProcessResult) -> dict[str, Any]:
     return out
 
 
+#: messages of the request being judged, sent once it is judged
+_AFTERWARDS: ContextVar[list[Callable[[], Awaitable[Any]]] | None] = ContextVar(
+    "yukti_afterwards", default=None)
+
+
+class _SlackAfterwards(SlackIntegration):
+    """Slack, told after a request is judged and not in the middle of it: others must not
+    wait for it, and nothing may change between looking up and judging."""
+
+    async def notify(self, *args: Any, **kwargs: Any) -> None:
+        send = functools.partial(super().notify, *args, **kwargs)
+        if (later := _AFTERWARDS.get()) is None:
+            await send()
+        else:
+            later.append(send)
+
+
+@asynccontextmanager
+async def _in_one_go(state: Any) -> AsyncIterator[list[Callable[[], Awaitable[Any]]]]:
+    """Judge a request while no other one of this copy is judged and no envelope is
+    declared here: the ledger is then in the order in which things were looked up, and
+    replays. What is slow and not part of judging goes on the list and runs at the end."""
+    later: list[Callable[[], Awaitable[Any]]] = []
+    token = _AFTERWARDS.set(later)
+    try:
+        async with state.judging:
+            yield later
+    finally:
+        _AFTERWARDS.reset(token)
+        for send in later:
+            try:
+                await send()
+            except Exception:
+                _logger.exception("a decision was recorded and could not be announced")
+
+
 async def _run_pipeline(
     state: Any,
     simulator: FleetSimulator | BreakoutSimulator | ScenarioSimulator,
@@ -442,11 +498,9 @@ def _build_for_mode(
         # the window applies while the file is loaded, not only after: before
         # 0.6.6 the whole ledger was loaded into memory first, so a large ledger
         # could not start again (2026-12-21: 455 MB needed 1.36 GiB and 59 s)
-        runtime.evidence = ChainFileEvidenceStore(
-            evidence_path, max_index=(limits or StateLimits()).evidence_window
-        )
+        runtime.evidence = _open_ledger(Path(evidence_path), None, limits)
     if slack_url := os.environ.get("YUKTI_SLACK_WEBHOOK"):
-        runtime.integrations.append(SlackIntegration(SlackConfig(webhook_url=HttpUrl(slack_url))))
+        runtime.integrations.append(_SlackAfterwards(SlackConfig(webhook_url=HttpUrl(slack_url))))
     return runtime, simulator, families, headline
 
 
@@ -509,15 +563,41 @@ def _region_config_from_env() -> RegionConfig | None:
     )
 
 
+def _open_ledger(
+    path: Path, region: str | None, limits: StateLimits | None
+) -> ChainFileEvidenceStore:
+    """This copy's own ledger: one file, or cut into segments when
+    ``YUKTI_LEDGER_SEGMENT_BYTES`` is set (:mod:`yukti.core.evidence.segments`)."""
+    window = (limits or StateLimits()).evidence_window
+    storage = os.environ.get("YUKTI_LEDGER_STORAGE", "")
+    if region is not None and storage.strip() and "{region}" not in storage:
+        raise RegionError("with regions, YUKTI_LEDGER_STORAGE must contain {region}")
+    policy = SegmentPolicy.from_env(os.environ.get, region)
+    if policy is None:
+        if read_spine(path):
+            raise ValueError(f"{path} is cut into segments; set YUKTI_LEDGER_SEGMENT_BYTES")
+        return ChainFileEvidenceStore(path, region=region, max_index=window, exclusive=True)
+    return SegmentedEvidenceStore(path, policy=policy, region=region, max_index=window)
+
+
+async def _seal_when_due(app: FastAPI) -> None:
+    """Seal a quiet ledger by age: writes seal a busy one themselves."""
+    while True:
+        await asyncio.sleep(1.0)
+        for dom in (getattr(app.state, "region_domains", None) or {None: app.state}).values():
+            store = dom.runtime.evidence
+            if isinstance(store, SegmentedEvidenceStore):
+                with suppress(LedgerFlushError):  # the store refuses writes from here on
+                    store.seal_if_due()
+
+
 def _regional_evidence(
     runtime: Runtime, config: RegionConfig, region: str, limits: StateLimits | None = None
 ) -> None:
     """Give ``runtime`` its region's own chain (durable when a directory is set)."""
     ledger = config.ledger(region)
     runtime.evidence = (
-        ChainFileEvidenceStore(
-            ledger, region=region, max_index=(limits or StateLimits()).evidence_window
-        )
+        _open_ledger(ledger, region, limits)
         if ledger is not None
         else InMemoryEvidenceStore()
     )
@@ -538,6 +618,20 @@ _OPERATOR_TOKENS_ENV = "YUKTI_OPERATOR_TOKENS"
 _TAINT_WINDOW_ENV = "YUKTI_TAINT_WINDOW_SECONDS"
 _SESSION_IDLE_ENV = "YUKTI_SESSION_IDLE_SECONDS"
 _SESSION_MAX_ENV = "YUKTI_SESSION_MAX_SECONDS"
+
+
+async def _json_text(request: Request) -> Any:
+    """The body as JSON whose text can be stored. Half of a surrogate pair is legal in a
+    JSON escape but is no character: it cannot be written to the state or the ledger, and
+    a relay would resend it for ever if it were answered with a server error."""
+    raw = await request.body()
+    try:
+        doc = json.loads(raw)
+        if b"\\ud" in raw.lower():
+            json.dumps(doc, ensure_ascii=False).encode()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"not storable JSON text: {exc}") from exc
+    return doc
 
 
 def _parse_ingest_tokens(raw: str) -> dict[str, str]:
@@ -582,6 +676,9 @@ def parse_relays(raw: str) -> dict[str, frozenset[str]]:
 
 
 def _relay_agent_set(relay: str, agents: Any) -> frozenset[str]:
+    for name in agents:
+        if "\x00" in name or len(name.encode()) > 500:
+            raise RelayConfigError(f"relay {relay!r}: agent name too long or not text: {name[:60]!r}")
     names = [normalize_principal(a) for a in agents]
     if any("*" in a for a in names):
         raise RelayConfigError(f"relay {relay!r}: a wildcard is not an agent set")
@@ -612,6 +709,20 @@ def relay_claim(
     return None, claim
 
 
+@contextmanager
+def _unavailable_is_503() -> Iterator[None]:
+    """State or ledger the server cannot use right now: the caller retries (exporters
+    do on 503); nothing is answered as if it had been judged."""
+    try:
+        yield
+    except (StateUnavailable, LedgerFlushError) as exc:
+        _logger.error("ingest refused: %s", exc)
+        raise HTTPException(
+            status_code=503, detail=f"cannot judge or record safely: {exc}",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -622,14 +733,64 @@ def _bearer(request: Request) -> str:
     return presented.strip() if scheme.lower() == "bearer" else ""
 
 
-def _match_token(presented: str, table: Mapping[str, str]) -> str | None:
-    """Constant-time lookup of a presented bearer token in a token -> principal map."""
-    match: str | None = None
-    if presented:
-        for token, principal in table.items():
-            if hmac.compare_digest(token.encode(), presented.encode()):
-                match = principal
-    return match
+def token_sha256(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class TokenTable(dict[str, str]):
+    """A token -> principal map, looked up by the token's SHA-256.
+
+    One hash per request however many tokens there are. Comparing the presented token
+    with every entry, as before 0.8, cost more with each agent added. What a lookup's
+    timing can reveal is about the hash, which does not help guess the token."""
+
+    def __init__(self, tokens: Mapping[str, str]) -> None:
+        super().__init__(tokens)
+        self._by_hash = {token_sha256(t): p for t, p in tokens.items()}
+
+    def match(self, digest: str) -> str | None:
+        return self._by_hash.get(digest)
+
+
+def _match_token(presented: str, table: TokenTable) -> str | None:
+    return table.match(token_sha256(presented)) if presented else None
+
+
+def _registered(state: Any, presented: str) -> tuple[str, bool] | None:
+    """``(principal, revoked)`` for a token registered or revoked while running."""
+    db: SharedState | None = getattr(state, "credentials", None)
+    return db.credential(token_sha256(presented)) if db is not None and presented else None
+
+
+def _ingest_principal(state: Any, presented: str) -> str | None:
+    known = _registered(state, presented)
+    if known is not None:
+        who = None if known[1] else known[0]
+    else:
+        who = _match_token(presented, state.ingest_principals)
+    if presented and getattr(state, "credentials", None) is not None:
+        guesses: OrderedDict[str, str | None] = state.credential_guesses
+        guesses[token_sha256(presented)] = who
+        guesses.move_to_end(token_sha256(presented))
+        while len(guesses) > _GUESSES:
+            guesses.popitem(last=False)
+    return who
+
+
+#: credentials whose last known owner is kept, only to know what to look up with them
+_GUESSES = 50_000
+
+
+def _presumed_principal(request: Request) -> tuple[str | None, str | None]:
+    """Who this caller was when last seen, and the hash of its credential, so that whom
+    the credential belongs to NOW can be asked together with everything else. Nothing may
+    be judged or answered for the presumed caller before the two are found to agree."""
+    state, presented = request.app.state, _bearer(request)
+    if not presented or getattr(state, "credentials", None) is None:
+        return _authenticated_principal(request), None
+    digest = token_sha256(presented)
+    who = state.credential_guesses.get(digest, state.ingest_principals.match(digest))
+    return who or _certified_principal(request), digest
 
 
 #: Recorded as ``declared_by`` when the control plane is open (the explicit
@@ -660,8 +821,11 @@ def _require_operator(request: Request) -> str:
     presented = _bearer(request)
     operator = _match_token(presented, state.operator_principals)
     if operator is not None:
+        known = _registered(state, presented)
+        if known is not None and known[1]:
+            raise HTTPException(status_code=401, detail="this operator credential was revoked")
         return operator
-    if _match_token(presented, state.ingest_principals) is not None or (
+    if _ingest_principal(state, presented) is not None or (
         state.trusted_cert_header
         and request.headers.get(state.trusted_cert_header, "").strip() in state.cert_principals
     ):
@@ -691,10 +855,12 @@ def _authenticated_principal(request: Request) -> str | None:
     when no registered credential is presented.
     """
     state = request.app.state
-    # compare every entry in constant time; never short-circuit on a hit
-    match = _match_token(_bearer(request), state.ingest_principals)
-    if match is not None:
-        return match
+    match = _ingest_principal(state, _bearer(request))
+    return match if match is not None else _certified_principal(request)
+
+
+def _certified_principal(request: Request) -> str | None:
+    state = request.app.state
     header = state.trusted_cert_header
     if header:
         subject = request.headers.get(header, "").strip()
@@ -865,6 +1031,7 @@ def install_domain(state: Any, mode: str, runtime: Runtime, limits: StateLimits)
         window=limits.taint_window, max_principals=limits.taint_principals
     )
     # span ids already judged, for idempotent exporter retries (SC4)
+    state.shared = None  # see attach_shared_state
     state.seen_spans = SeenSpans(max_spans=limits.seen_spans, ttl=limits.seen_span_ttl)
     # the instruction a judged span named, by span, for duplicate receipts (ADR-0002);
     # which instruction stands for an (agent, target) pair is the enforcer's outbox,
@@ -917,6 +1084,244 @@ async def record_activation(state: Any, limits: StateLimits, at: float) -> str:
     )
 
 
+_STATE_PATH_ENV = "YUKTI_STATE_PATH"
+_STATE_URL_ENV = "YUKTI_STATE_URL"
+
+
+def _state_path(runtime: Runtime, region: str | None) -> Path | None:
+    """Where a domain's shared state lives: ``YUKTI_STATE_PATH`` (the same file for
+    every copy; with regions, a directory holding one file per region, so no region's
+    agents are named in another's file), else beside the ledger, else nowhere (a server
+    with no ledger keeps nothing: a demo)."""
+    if configured := os.environ.get(_STATE_PATH_ENV, "").strip():
+        base = Path(configured)
+        return base / f"{region}.state.db" if region is not None else base
+    store = runtime.evidence
+    if isinstance(store, ChainFileEvidenceStore):
+        return store.path.with_name(store.path.name + ".state.db")
+    return None
+
+
+def _state_url(region: str | None) -> str | None:
+    """The Postgres that copies on several hosts share: ``YUKTI_STATE_URL``. With regions
+    it must name ``{region}``, so each region's agents stay in that region's database."""
+    url = os.environ.get(_STATE_URL_ENV, "").strip()
+    if not url:
+        return None
+    if os.environ.get(_STATE_PATH_ENV, "").strip():
+        raise ValueError(f"set {_STATE_URL_ENV} or {_STATE_PATH_ENV}, not both")
+    if region is None:
+        return url
+    if "{region}" not in url:
+        raise ValueError(f"{_STATE_URL_ENV} must contain {{region}} when regions are configured")
+    return url.replace("{region}", region)
+
+
+def attach_shared_state(
+    state: Any, limits: StateLimits, now: float, opened: dict[Path | str, SharedState]
+) -> None:
+    """Move a freshly installed domain's verdict-bearing state into the shared
+    database, and rebuild there what its ledger holds and the database does not."""
+    runtime: Runtime = state.runtime
+    region = getattr(state, "region", None)
+    url = _state_url(region)
+    where = url or _state_path(runtime, region)
+    if where is None:
+        return
+    db = opened.get(where)
+    if db is None:
+        if url:
+            try:
+                from yukti.serve.postgres_state import PostgresState
+            except ImportError as exc:
+                raise RuntimeError(
+                    f"{_STATE_URL_ENV} needs the Postgres driver: pip install 'yukti[postgres]'"
+                ) from exc
+            db = PostgresState(url, window=limits.taint_window)
+        else:
+            db = SharedState(where)
+        opened[where] = db
+    scope = f"{region or '-'}/{state.mode}"
+    store = runtime.evidence
+    chain = store if isinstance(store, ChainFileEvidenceStore) else None
+    used = chain is not None and len(chain._records) > 0
+    new = db.open_scope(
+        scope,
+        db.ledger_id(chain.path) if chain is not None else "",
+        gap_until=now + limits.taint_window if used else 0.0,
+    )
+    if chain is not None and used:
+        # a ledger this database has not met is read in full, once; otherwise only
+        # its recent window, which repairs a read the database lost in a power cut
+        _rebuild_from_ledger(db, scope, state.mode, chain.scan() if new
+                             else iter(list(chain._records.values())), now - limits.taint_window, now)
+    state.shared = SharedDomain(db=db, scope=scope, window=limits.taint_window)
+    state.seen_spans = SharedSeenSpans(db, scope, limits.seen_span_ttl, receive_clock)
+    state.sessions = SharedSessions(
+        db, scope, idle=limits.session_idle, max_age=limits.session_max, clock=receive_clock
+    )
+    if isinstance(runtime.hitl, InMemoryHITLBackend):
+        runtime.hitl = SharedHITL(
+            db, scope, max_pending_per_principal=limits.pending_per_principal,
+            max_resolved=limits.resolved_interventions,
+        )
+
+
+def _rebuild_from_ledger(
+    db: SharedState, scope: str, mode: str, records: Iterator[EvidenceRecord], since: float,
+    now: float,
+) -> None:
+    """Bring back what this ledger shows: envelopes, reads, hand-offs and what was put on
+    shared files. The history is run once more in a scratch database, in order, because
+    what a file holds depends on what its writer held at that moment. What only another
+    copy's ledger shows is not known here."""
+    with tempfile.TemporaryDirectory(prefix="yukti-rebuild-") as folder:
+        scratch = SharedState(Path(folder) / "state.db", durable=False)
+        try:
+            _rebuild(db, scratch, scope, mode, records, since, now)
+        finally:
+            scratch.close()
+
+
+def _rebuild(
+    db: SharedState, scratch: SharedState, scope: str, mode: str,
+    records: Iterator[EvidenceRecord], since: float, now: float,
+) -> None:
+    envelopes: dict[str, EvidenceRecord] = {}
+    # who is known by an envelope, for telling which names in a span are agents
+    known: dict[str, TaskEnvelope] = {}
+    past = SharedDomain(db=scratch, scope=scope, window=now - since)
+    # None until an activation is seen (a window can start after it): then the records
+    # are this mode's, because switching mode opens with a new activation
+    live = True
+    for rec in records:
+        payload = rec.payload
+        if rec.tier is EvidenceTier.DECISION_GRADE and ACTIVATION_KEY in payload:
+            live = payload[ACTIVATION_KEY] == mode
+        elif not live:
+            continue
+        elif rec.tier is EvidenceTier.DECISION_GRADE and ENVELOPE_KEY in payload:
+            key = str(payload[ENVELOPE_KEY])
+            envelopes[key] = rec
+            with suppress(Exception):  # an unreadable one is reported below
+                known[key] = envelope_from_dict({**dict(payload.get("envelope") or {}), "agent": key})
+        elif rec.tier is EvidenceTier.DISCOVERY and INPUT_KEY in payload:
+            doc = payload[INPUT_KEY]
+            if doc.get("kind") != "span":
+                continue
+            obs = _observation_from_doc(doc["observation"])
+            labels = read_labels(obs)
+            relay = doc.get("relay_agents")
+            vouched, _ = relay_claim(obs.payload, frozenset(relay) if relay is not None else None)
+            who = vouched or doc.get("principal") or str(obs.payload.get("agent", ""))
+            reader, at = normalize_principal(who), float(doc["received_at"])
+            if labels:
+                scratch.add_reads(scope, [(reader, c, at, run_key(obs)) for c in labels])
+            _follow_data(past, obs, reader, known, at)
+    for own in (True, False):
+        if rows := scratch.all_reads(scope, own=own, since=since):
+            db.add_reads(scope, rows, own=own)
+    for parent, child, first, last in scratch.all_handoffs(scope):
+        for at in (first, last):
+            db._record_hand_off(scope, parent, child, at)
+    have = db.envelopes(scope, envelopes)
+    for key, rec in envelopes.items():
+        if key in have:
+            continue  # the database is newer than this ledger's copy
+        doc = rec.payload.get("envelope")
+        try:
+            digest = envelope_digest(envelope_from_dict({**dict(doc or {}), "agent": key}))
+        except Exception as exc:  # an unreadable record must not stop startup
+            _logger.warning("envelope for %s not restored: unreadable (%s)", key, exc)
+            continue
+        if digest != rec.payload.get("envelope_sha256"):
+            _logger.warning("envelope for %s not restored: it does not match its digest", key)
+            continue
+        db.put_envelope(scope, key, digest, dict(doc or {}), rec.payload.get("declared_by"),
+                        rec.sha256, now)
+
+
+def _gateway_settled(shared: SharedDomain | None, obs: Observation, agent: str) -> bool:
+    """The gateway already held this call for a person, or a person let it through. A
+    block on top would stop the released call. Only asked about a vouching relay's span."""
+    if obs.payload.get("gateway.reason") in ("data_flow_held", "data_flow_unverified"):
+        return True
+    rid = obs.payload.get("gateway.release_id")
+    return bool(rid) and shared is not None and shared.db.released_to(
+        shared.scope, str(rid), agent, str(obs.payload.get("gateway.request_id")))
+
+
+def _follow_data(
+    shared: SharedDomain, obs: Observation, reader: str, envelopes: dict[str, TaskEnvelope],
+    at: float,
+) -> None:
+    """Carry data classes along the two ways data moves between agents.
+
+    A shared resource: ``resource`` names it and ``access`` is ``read`` or ``write``. A
+    write leaves the writer's classes on the resource; a read gives the resource's
+    classes to the reader. A hand-off: the agent given work receives what the giver
+    holds, and what it reads from then on counts for the giver, who gets its answer."""
+    db, scope, since = shared.db, shared.scope, at - shared.window
+    resource = str(obs.payload.get("resource") or "").strip()
+    access = canonical_name(obs.payload.get("access"))
+    if resource and access != "write":  # an unstated access is read: more is followed
+        holder = resource_holder(resource)
+        db.pass_on(scope, holder, reader, f"from resource {resource}", at, since)
+        # what the gateway saw on it when the answer came back: the writer's span may
+        # still be on its way here
+        seen = obs.payload.get("resource_labels")
+        if isinstance(seen, list) and seen:
+            db.add_reads(scope, [(reader, str(c), at, f"from resource {resource}")
+                                 for c in seen], own=False)
+    if resource and access != "read":
+        db.pass_on(scope, reader, resource_holder(resource), f"from agent {reader}", at, since)
+    handed, children, _ = delegation_targets(obs.payload, reader, envelopes)
+    if handed and children:
+        db.hand_off(scope, reader, [normalize_principal(c) for c in children], at, since)
+
+
+def _look_up(
+    state: Any, observations: list[Observation], principal: str | None, at: float,
+    credential: str | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Fetch together what preparing these spans will ask the state for, in one trip that
+    also proves the answers: a replaced database may not know a read, an envelope or an
+    agent by now. Asking for too much is harmless, and what is missed is asked for later.
+    Returns the redacted payloads, by the id of the observation."""
+    shared: SharedDomain | None = state.shared
+    judged: dict[int, dict[str, Any]] = {}
+    if shared is None or not (observations or credential):
+        return judged
+    names = {normalize_principal(principal or "")}
+    actors, resources = {normalize_principal(principal or "")}, set()
+    for obs in observations:
+        # a payload that cannot be redacted is refused when it is prepared
+        with suppress(Exception):
+            judged[id(obs)] = _redact_for_judging(state.runtime, obs.payload)
+        names |= _agents_in(replace(obs, payload=judged.get(id(obs), obs.payload)))
+        actors |= {normalize_principal(str(obs.payload.get(key) or ""))
+                   for key in ("agent", "authenticated_principal")}
+        if resource := str(obs.payload.get("resource") or "").strip():
+            resources.add(resource_holder(resource))
+    shared.db.look_up(
+        shared.scope, since=at - shared.window, names=(names | actors) - {""},
+        resources=resources, spans=[obs.trace_id for obs in observations],
+        spans_since=at - state.seen_spans.ttl, sessions=actors - {""}, credential=credential)
+    return judged
+
+
+async def _load_envelopes(state: Any, shared: SharedDomain, names: set[str], at: float) -> None:
+    """Bring the envelopes this span can touch into this copy: read from the shared
+    database on every span (so a change on one copy binds on all at once) and recorded
+    on this copy's ledger before first use (so its ledger replays on its own)."""
+    rows = shared.db.envelopes(shared.scope, names)
+    for key, (digest, doc, by, evidence) in rows.items():
+        if state.envelope_digests.get(key) != digest:
+            await register_envelope_doc(
+                state, {**doc, "agent": key}, at, declared_by=by, restored_from=evidence
+            )
+
+
 async def register_envelope_doc(
     state: Any, doc: dict[str, Any], at: float, declared_by: str | None = None,
     restored_from: str | None = None,
@@ -933,7 +1338,7 @@ async def register_envelope_doc(
     state.envelope_digests[key] = digest
     runtime: Runtime = state.runtime
     await _ensure_activation(state)
-    await runtime.evidence.write(
+    state.envelope_evidence = await runtime.evidence.write(
         EvidenceRecord(
             sha256="",
             trace_id=f"envelope-{key}-{digest[:12]}",
@@ -1172,6 +1577,33 @@ def invoked_agents(payload: dict[str, Any]) -> list[str]:
     ]
 
 
+def _names_in(payload: dict[str, Any]) -> tuple[list[str], list[str], list[str], bool]:
+    """Every text of a span that can name another agent: ``(named as child, invoked, any
+    other text, nested too deep)``. Which envelopes are looked up and who is found to be
+    addressed both come from here, so none can be addressed whose envelope was not asked
+    for."""
+    explicit: list[str] = []
+    child = payload.get("child_agent")
+    if isinstance(child, list):
+        explicit += [str(v) for v in child]
+    elif child is not None:
+        explicit.append(str(child))
+    strings: list[str] = []
+    too_deep = False
+    for key, value in payload.items():
+        if key not in _SELF_KEYS:
+            found, deep = _nested_strings(value)
+            strings += found
+            too_deep = too_deep or deep
+    return explicit, invoked_agents(payload), strings, too_deep
+
+
+def _agents_in(obs: Observation) -> set[str]:
+    """The same as normalized names. A conflicting span id is added to the span later on."""
+    explicit, invoked, strings, _ = _names_in(obs.payload)
+    return {normalize_principal(v) for v in (*explicit, *invoked, *strings, obs.trace_id)} - {""}
+
+
 def delegation_targets(
     payload: dict[str, Any], acting: str | None, envelopes: dict[str, TaskEnvelope]
 ) -> tuple[bool, list[str], list[str]]:
@@ -1190,24 +1622,10 @@ def delegation_targets(
     agent's own run span, not a hand-off.
     """
     me = normalize_principal(acting) if acting else ""
-    explicit: list[str] = []
-    child = payload.get("child_agent")
-    if isinstance(child, list):
-        explicit += [str(v) for v in child]
-    elif child is not None:
-        explicit.append(str(child))
-    invoked = invoked_agents(payload)
+    explicit, invoked, strings, too_deep = _names_in(payload)
     self_run = bool(invoked) and normalize_principal(payload.get("gen_ai.agent.name")) == me
-    scanned: list[str] = []
-    too_deep = False
-    for key, value in payload.items():
-        if key in _SELF_KEYS:
-            continue
-        strings, deep = _nested_strings(value)
-        too_deep = too_deep or deep
-        for v in strings:
-            if normalize_principal(v) in envelopes and normalize_principal(v) != me:
-                scanned.append(v)
+    scanned = [v for v in strings
+               if normalize_principal(v) in envelopes and normalize_principal(v) != me]
     others = [v for v in invoked if normalize_principal(v) != me]
     candidates = explicit + others + scanned
     registered: list[str] = []
@@ -1256,6 +1674,7 @@ async def _record_enforcement(
             parent_sha256s=parents,
         )
     )
+    await runtime.evidence.sync()
     if route is not None:
         await runtime.hitl.enqueue(
             Intervention(
@@ -1339,7 +1758,66 @@ def _standing_at(outbox: Outbox, agent: str, target: str, *, at: float) -> str |
     return outbox.standing(agent, target, at)
 
 
+@dataclass
+class _Prepared:
+    """A span whose look-ups are done and which is not recorded yet."""
+
+    raw: Observation
+    obs: Observation
+    input_doc: dict[str, Any]
+    facts: dict[str, Any] | None
+    conflict_with: SeenSpan | None
+    policy_context: dict[str, Any]
+    #: the envelopes its verdict rests on, which another request may replace meanwhile
+    envelopes: dict[str, TaskEnvelope]
+    span_key: str
+    digest: str
+    claimed: str
+    acting: str | None
+    relayed_by: str | None
+    refused: str | None
+    vouched: str | None
+    instructs: bool
+    bind_key: str | None
+    session_key: str
+    reader: str
+    floor: Decision | None
+    floor_rationale: str | None
+    at: float
+    recorded: dict[str, Any] | None
+    #: a span judged before: its receipt, and nothing more to do
+    entry: dict[str, Any] | None = None
+
+
 async def judge_span(
+    state: Any,
+    raw: Observation,
+    principal: str | None,
+    at: float,
+    *,
+    recorded: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], ProcessResult | None]:
+    """Prepare and decide one span on its own: a replayed input."""
+    return await decide_span(state, await prepare_span(state, raw, principal, at, recorded=recorded))
+
+
+def _together(spans: list[tuple[Observation, Any]]) -> list[list[tuple[Observation, Any]]]:
+    """Spans that can be prepared before the first of them is decided: a limited number,
+    and never two with one id, because the second must find the first's verdict. Without a
+    shared state there is nothing to save, and each span is on its own."""
+    groups: list[list[tuple[Observation, Any]]] = []
+    ids: set[str] = set()
+    for obs, domain in spans:
+        if not groups or len(ids) >= SPANS_TOGETHER or obs.trace_id in ids \
+                or domain.shared is None:
+            groups.append([])
+            ids = set()
+        groups[-1].append((obs, domain))
+        ids.add(obs.trace_id)
+    return groups
+
+
+async def prepare_span(
     state: Any,
     raw: Observation,
     principal: str | None,
@@ -1348,11 +1826,11 @@ async def judge_span(
     recorded: dict[str, Any] | None = None,
     relay_agents: frozenset[str] | None = None,
     instructs: bool = False,
-    standing: Callable[[str, str], str | None] | None = None,
-    block_seconds: int | None = None,
-) -> tuple[dict[str, Any], ProcessResult | None]:
-    """Judge one ingested span. Returns the receipt entry and, when the engine
-    ran, its :class:`ProcessResult` (for the live broadcast).
+    judged: dict[str, Any] | None = None,
+) -> _Prepared:
+    """Bind one ingested span to its agent and find out what the shared state says about
+    it. Nothing is recorded or answered here. The reads it adds are committed by the
+    caller, for all spans prepared together, before :func:`decide_span`.
 
     ``relay_agents`` is set when ``principal`` is an operator-registered relay:
     the agents it may vouch for. A span naming one of them in
@@ -1364,7 +1842,8 @@ async def judge_span(
     redacted and its binding configuration replaces the live one."""
     runtime: Runtime = state.runtime
     if recorded is None:
-        judged = _redact_for_judging(runtime, raw.payload)
+        if judged is None:
+            judged = _redact_for_judging(runtime, raw.payload)
         obs = replace(raw, payload=judged)
     else:
         obs = _observation_from_doc(recorded["observation"])
@@ -1388,11 +1867,14 @@ async def judge_span(
     if relay_agents is not None:
         # only a relay's input carries its agent set, so a ledger with no relay
         # configured is byte-for-byte what it was before relays existed
-        input_doc["relay_agents"] = sorted(relay_agents)
+        # which of the agents this span names the relay could speak for: the only part of
+        # its list the verdict used. The list itself is configuration and can hold every
+        # agent there is, so writing it on each event made an event cost the fleet's size.
+        claim = normalize_principal(str(obs.payload.get("authenticated_principal") or ""))
+        input_doc["relay_agents"] = [claim] if claim in relay_agents else []
         if instructs:
             input_doc["relay_instructs"] = True
     dataflow = getattr(state, "mode", "") == "dataflow"
-    taint: PrincipalTaintStore = state.taint
     seen: SeenSpans = state.seen_spans
     sessions: SessionTracker = state.sessions
     bundle: dict[str, Any] = state.governance_bundle
@@ -1400,8 +1882,6 @@ async def judge_span(
     envelopes: dict[str, TaskEnvelope] = state.envelopes
 
     claimed = str(obs.payload.get("agent", ""))
-    forced: Decision | None = None
-    forced_rationale: str | None = None
     floor: Decision | None = None
     floor_rationale: str | None = None
     bind_key: str | None
@@ -1410,24 +1890,6 @@ async def judge_span(
     vouched, refused = relay_claim(obs.payload, relay_agents) if principal else (None, None)
     acting = vouched or principal
     relayed_by = principal if vouched else None
-    standing_iid: str | None = None
-    block_seconds_used: int | None = None
-    if instructs and vouched is not None:
-        # which instruction already stands for this agent and target, and how long a
-        # new block lasts: facts from the enforcer, recorded on the input so replay
-        # reads the same answers and needs no clock
-        if recorded is not None:
-            got = recorded.get("relay_standing")
-            standing_iid = str(got) if got else None
-            secs = recorded.get("relay_block_seconds")
-            block_seconds_used = int(secs) if secs is not None else None
-        else:
-            if standing is not None:
-                standing_iid = standing(vouched, instruction_target(obs.payload))
-            block_seconds_used = block_seconds
-        input_doc["relay_standing"] = standing_iid
-        if block_seconds_used is not None:
-            input_doc["relay_block_seconds"] = block_seconds_used
     if refused is not None:
         floor = Decision.GATE
         floor_rationale = (
@@ -1490,6 +1952,14 @@ async def judge_span(
         # dev switch only: bind by the claimed name, as before
         bind_key = claimed if dev_unauthenticated else None
     env_key = normalize_principal(bind_key) if bind_key else ""
+    shared: SharedDomain | None = state.shared if recorded is None else None
+    #: what the shared state said when this span was judged. Another copy may have
+    #: written it, so this copy's ledger alone cannot re-derive it: it is recorded.
+    facts: dict[str, Any] | None = recorded.get("state_read") if recorded is not None else None
+    if shared is not None:
+        named = ({env_key} | _agents_in(obs)) - {""}
+        await _load_envelopes(state, shared, named, at)
+        envelopes = {n: envelopes[n] for n in named if n in envelopes}
     policy_context: dict[str, Any] = {
         "envelope_agent": env_key or None,
         "envelope_sha256": env_digests.get(env_key) if env_key else None,
@@ -1499,8 +1969,12 @@ async def judge_span(
     # idempotent replay; with different content it is a conflict to GATE.
     span_key = obs.trace_id
     digest = payload_digest(obs.payload)
-    prior = seen.get(span_key)
+    prior = seen.get(span_key) if facts is None else None
     conflict_with: SeenSpan | None = None
+    if facts is not None and facts.get("conflict"):
+        first = facts["conflict"]
+        conflict_with = SeenSpan(first["digest"], "", (), first["evidence_sha256"], at)
+        span_key = f"{span_key}:conflict:{digest[:12]}"
     if prior is not None and prior.digest != digest:
         # Span-id reuse with new content (I2, SC4). The new payload is
         # judged in full under its own derived id, floored at GATE; the
@@ -1514,25 +1988,110 @@ async def judge_span(
     if prior is not None and prior.digest == digest:
         # Nothing is written for an idempotent resend: the receipt points at
         # the original decision record, which is itself replayable.
-        return (
-            {
-                "trace_id": span_key,
-                "decision": prior.decision,
-                "patterns": list(prior.patterns),
-                "duplicate": True,
-                "evidence_sha256": prior.evidence_sha256,
-                "policy_context": policy_context,
-                "authenticated_principal": acting,
-                "claimed_agent": claimed,
-                **({"relayed_by": relayed_by} if relayed_by else {}),
-                **(
-                    {"instruction_id": state.instruction_by_span[span_key]}
-                    if span_key in state.instruction_by_span
-                    else {}
-                ),
-            },
-            None,
-        )
+        entry = {
+            "trace_id": span_key,
+            "decision": prior.decision,
+            "patterns": list(prior.patterns),
+            "duplicate": True,
+            "evidence_sha256": prior.evidence_sha256,
+            "policy_context": policy_context,
+            "authenticated_principal": acting,
+            "claimed_agent": claimed,
+            **({"relayed_by": relayed_by} if relayed_by else {}),
+            **(
+                {"instruction_id": state.instruction_by_span[span_key]}
+                if span_key in state.instruction_by_span
+                else {}
+            ),
+        }
+    else:
+        entry = None
+    session_key = (
+        normalize_principal(acting)
+        if acting is not None
+        else (normalize_principal(claimed) if dev_unauthenticated and claimed else "")
+    )
+    reader = normalize_principal(bind_key or claimed)
+    if shared is not None and entry is None:
+        # Committed before the span is recorded or answered: if that fails the caller
+        # gets a 503 and retries, and nothing was judged without it.
+        labels = read_labels(obs) if dataflow else []
+        if labels:
+            shared.db.add_reads(shared.scope, [(reader, c, at, run_key(obs)) for c in labels])
+        since = at - shared.window
+        held: dict[str, tuple[float, str]] = {}
+        inherited: dict[str, tuple[float, str]] = {}
+        incomplete = dataflow and shared.db.in_gap(shared.scope, at)
+        if dataflow:
+            _follow_data(shared, obs, reader, envelopes, at)
+            if is_egress(obs):
+                held = shared.db.reads(shared.scope, reader, since)
+                inherited = shared.db.inherited(shared.scope, reader, since)
+        facts = {
+            "reads": {c: [t, run] for c, (t, run) in sorted(held.items())},
+            "inherited": {c: [t, how] for c, (t, how) in sorted(inherited.items())},
+            "history_incomplete": incomplete,
+            "conflict": (
+                {"digest": conflict_with.digest, "evidence_sha256": conflict_with.evidence_sha256}
+                if conflict_with is not None else None
+            ),
+            "session_finding": sessions.observe(session_key) if session_key else None,
+        }
+    if facts is not None:
+        input_doc["state_read"] = facts
+    return _Prepared(
+        raw=raw, obs=obs, input_doc=input_doc, facts=facts, conflict_with=conflict_with,
+        policy_context=policy_context, envelopes=envelopes, span_key=span_key, digest=digest,
+        claimed=claimed, acting=acting, relayed_by=relayed_by, refused=refused, vouched=vouched,
+        instructs=instructs, bind_key=bind_key, session_key=session_key, reader=reader,
+        floor=floor, floor_rationale=floor_rationale, at=at, recorded=recorded, entry=entry)
+
+
+async def decide_span(
+    state: Any,
+    span: _Prepared,
+    *,
+    standing: Callable[[str, str], str | None] | None = None,
+    block_seconds: int | None = None,
+) -> tuple[dict[str, Any], ProcessResult | None]:
+    """Record a prepared span and judge it. Returns the receipt entry and, when the
+    engine ran, its :class:`ProcessResult` (for the live broadcast)."""
+    if span.entry is not None:
+        return span.entry, None
+    runtime: Runtime = state.runtime
+    dev_unauthenticated = bool(state.allow_unauthenticated_ingest)
+    dataflow = getattr(state, "mode", "") == "dataflow"
+    taint: PrincipalTaintStore = state.taint
+    unbound: Decision | None = state.unbound_agent_decision
+    obs, input_doc, facts, recorded, at = (
+        span.obs, span.input_doc, span.facts, span.recorded, span.at)
+    conflict_with, policy_context, envelopes = (
+        span.conflict_with, span.policy_context, span.envelopes)
+    span_key, digest, claimed, acting = span.span_key, span.digest, span.claimed, span.acting
+    relayed_by, refused, vouched = span.relayed_by, span.refused, span.vouched
+    instructs, bind_key, reader = span.instructs, span.bind_key, span.reader
+    session_key, floor, floor_rationale = span.session_key, span.floor, span.floor_rationale
+    shared: SharedDomain | None = state.shared if recorded is None else None
+    forced: Decision | None = None
+    forced_rationale: str | None = None
+    standing_iid: str | None = None
+    block_seconds_used: int | None = None
+    if instructs and vouched is not None:
+        # which instruction already stands for this agent and target, and how long a
+        # new block lasts: facts from the enforcer, recorded on the input so replay
+        # reads the same answers and needs no clock
+        if recorded is not None:
+            got = recorded.get("relay_standing")
+            standing_iid = str(got) if got else None
+            secs = recorded.get("relay_block_seconds")
+            block_seconds_used = int(secs) if secs is not None else None
+        else:
+            if standing is not None:
+                standing_iid = standing(vouched, instruction_target(obs.payload))
+            block_seconds_used = block_seconds
+        input_doc["relay_standing"] = standing_iid
+        if block_seconds_used is not None:
+            input_doc["relay_block_seconds"] = block_seconds_used
     # Not a duplicate: this input is judged, so it is recorded first.
     input_sha, input_ev = await _write_input(state, input_doc, at)
     policy_context = _replay_context(policy_context, input_sha, input_ev, at)
@@ -1569,19 +2128,33 @@ async def judge_span(
         )
     # Session age (SC8): continuous activity of the authenticated principal
     # (or, under the dev switch only, the claimed name). Detect, not enforce.
-    session_key = (
-        normalize_principal(acting)
-        if acting is not None
-        else (normalize_principal(claimed) if dev_unauthenticated and claimed else "")
-    )
-    finding = sessions.observe(session_key) if session_key else None
+    if facts is not None:
+        finding = facts["session_finding"]
+    else:
+        finding = state.sessions.observe(session_key) if session_key else None
     if dataflow:
-        obs = taint.apply(obs, normalize_principal(bind_key or claimed))
+        if facts is None:
+            obs = taint.apply(obs, reader)
+        else:
+            if recorded is not None:
+                # the recorded history may hold MORE than this ledger (other copies),
+                # never less: a read on this very ledger must be in it
+                missing = set(taint.held(reader)) - set(facts["reads"])
+                if missing and is_egress(obs):
+                    raise UnrecordableValue(
+                        f"its recorded read history omits {sorted(missing)}, which "
+                        f"{reader!r} read earlier on this ledger"
+                    )
+                taint.apply(obs, reader)
+            obs = PrincipalTaintStore.stamp(
+                obs, {c: (t, run) for c, (t, run) in facts["reads"].items()},
+                facts["history_incomplete"],
+            )
         if obs.extra.get("provenance_unverifiable"):
             floor = Decision.GATE
             note = (
-                "provenance_unverifiable: this principal's read history was "
-                "evicted from the bounded taint store within the taint window, "
+                "provenance_unverifiable: this principal's read history is "
+                "known to be incomplete within the taint window, "
                 "so the egress cannot be cleared"
             )
             floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
@@ -1600,6 +2173,17 @@ async def judge_span(
             floor = Decision.GATE
             contract_note = f"telemetry_contract_violation: {violation}"
             floor_rationale = f"{floor_rationale}; {contract_note}" if floor_rationale else contract_note
+    if env is not None and dataflow and facts is not None:
+        loose = {c: how for c, (_, how) in facts["inherited"].items()
+                 if c not in facts["reads"] and not env.covers_data_egress(c)}
+        if loose:
+            # it never read the class itself, so a leak is not demonstrated; the data
+            # did reach it, so the egress is not shown clean either. A human decides.
+            floor = Decision.GATE
+            note = "inherited_data: " + ", ".join(
+                f"{c} ({how})" for c, how in sorted(loose.items())
+            ) + " reached this agent and it holds no grant to send it out"
+            floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
     if env is not None:
         extra = {**obs.extra, "task_envelope": env}
         # Stamp the declared envelope of every agent the span hands work to, so the
@@ -1665,7 +2249,7 @@ async def judge_span(
         patterns = [m.pattern_name for m in result.pattern_matches]
         if conflict is not None:
             patterns.append("span_id_conflict")
-        seen.remember(
+        state.seen_spans.remember(
             span_key,
             digest,
             result.decision.name,
@@ -1691,6 +2275,7 @@ async def judge_span(
             and acting is not None
             and result.decision == Decision.DENY
             and result.evidence_chain
+            and not _gateway_settled(shared, obs, normalize_principal(acting))
         ):
             await _instruct(
                 state, entry, obs, acting, span_key, result, patterns, policy_context, at,
@@ -1704,6 +2289,8 @@ async def judge_span(
         entry["session_age_exceeded"] = await _record_session_finding(
             runtime, finding, obs.trace_id, policy_context, input_ev
         )
+        if shared is not None:
+            state.sessions.recorded(session_key)
     return entry, result
 
 
@@ -1834,6 +2421,7 @@ def create_app(
     ack_timeout: float | None = None,
     outbox_path: Path | None = None,
     enforcement_loop: bool = True,
+    approvers: Approvers | None = None,
     gateway_log_readers: Mapping[str, LogReader] | None = None,
     lift_sender: Sender | None = None,
     block_seconds: int | None = None,
@@ -1892,6 +2480,13 @@ def create_app(
         if max_env := os.environ.get(_SESSION_MAX_ENV):
             limits = replace(limits, session_max=float(max_env))
 
+    async def close_ledgers(app: FastAPI) -> None:
+        for dom in (getattr(app.state, "region_domains", None) or {None: app.state}).values():
+            rt = getattr(dom, "runtime", None)
+            if rt is not None and isinstance(rt.evidence, ChainFileEvidenceStore):
+                await rt.evidence.sync()
+                rt.evidence.close()
+
     async def activate_mode(app: FastAPI, mode: str) -> None:
         """Swap the live governance domain: tear down the current pipeline, build
         the new one, reset state, and tell connected dashboards to re-render.
@@ -1909,6 +2504,7 @@ def create_app(
             old_task.cancel()
             with suppress(asyncio.CancelledError):
                 await old_task
+        await close_ledgers(app)  # one writer per ledger, this server included
         runtime, simulator, families, headline = _build_for_mode(mode, fleet_config, limits)
         now = float(app.state.clock())
         if region_config is not None:
@@ -1934,6 +2530,19 @@ def create_app(
         # runtime, bundle, envelopes, taint, seen spans, sessions: all fresh
         install_domain(app.state, mode, runtime, limits)
         mark_activated(app.state, limits, now)
+        for dom in (getattr(app.state, "region_domains", None) or {None: app.state}).values():
+            attach_shared_state(dom, limits, now, app.state.shared_dbs)
+            torn = getattr(dom.runtime.evidence, "torn_tail", None)
+            if torn:
+                _logger.error("ledger ended in a half-written line, set aside: %s", torn)
+                await _ensure_activation(dom)
+                await dom.runtime.evidence.write(EvidenceRecord(
+                    sha256="", trace_id=f"ledger-tail-{torn['sha256'][:12]}",
+                    tier=EvidenceTier.DECISION_GRADE,
+                    payload={"ledger_tail_set_aside": torn}, timestamp=now,
+                ))
+        app.state.credentials = app.state.shared.db if app.state.shared else None
+        app.state.credential_guesses = OrderedDict()
         app.state.simulator = simulator
         app.state.pattern_families = families
         app.state.headline_vocab = headline
@@ -1947,11 +2556,13 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.hub = WebSocketHub()
+        app.state.judging = asyncio.Lock()
         app.state.task = None
+        app.state.shared_dbs = {}
         await activate_mode(app, _resolve_mode())
         for region, dom in (getattr(app.state, "region_domains", None) or {None: app.state}).items():
             store = dom.runtime.evidence
-            if isinstance(store, InMemoryEvidenceStore):
+            if dom.shared is None and isinstance(store, InMemoryEvidenceStore):
                 n = await restore_envelopes(dom, await store.iter_all(), float(app.state.clock()))
                 if n:
                     _logger.warning("restored %d task envelope(s) from the ledger (region %s)", n, region)
@@ -1972,9 +2583,13 @@ def create_app(
             if app.state.enforcer is not None and enforcement_loop
             else None
         )
+        sealer = asyncio.create_task(_seal_when_due(app))
         try:
             yield
         finally:
+            sealer.cancel()
+            with suppress(asyncio.CancelledError):
+                await sealer
             if enforcer_task is not None:
                 enforcer_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1987,6 +2602,9 @@ def create_app(
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            await close_ledgers(app)
+            for db in app.state.shared_dbs.values():
+                db.close()
 
     app = FastAPI(
         title="Yukti",
@@ -1994,18 +2612,27 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+
+    async def unavailable(request: Request, exc: Exception) -> JSONResponse:
+        """Wherever a request needs the state or the ledger, also to look up a token."""
+        _logger.error("%s refused: %s", request.url.path, exc)
+        return JSONResponse({"detail": "cannot judge or record safely right now"},
+                            status_code=503, headers={"Retry-After": "1"})
+
+    for kind in (StateUnavailable, LedgerFlushError):
+        app.add_exception_handler(kind, unavailable)
     # App-level config, persistent across mode switches (activate_mode resets
     # only the domain-specific state - runtime, envelopes, simulator).
     app.state.unbound_agent_decision = unbound_agent_decision
     app.state.state_limits = limits
     app.state.region_config = region_config
     app.state.clock = clock or time.time
-    app.state.ingest_principals = dict(
+    app.state.ingest_principals = TokenTable(
         ingest_principals
         if ingest_principals is not None
         else _parse_ingest_tokens(os.environ.get(_INGEST_TOKENS_ENV, ""))
     )
-    app.state.operator_principals = dict(
+    app.state.operator_principals = TokenTable(
         operator_principals
         if operator_principals is not None
         else _parse_ingest_tokens(os.environ.get(_OPERATOR_TOKENS_ENV, ""))
@@ -2016,6 +2643,11 @@ def create_app(
             "a credential cannot be both an ingest token and an operator token "
             f"({len(shared)} shared); an agent holding it could declare its own envelope"
         )
+    if approvers is None and (keys := os.environ.get("YUKTI_APPROVERS_FILE", "").strip()):
+        approvers = Approvers(
+            Path(keys), allow_software_keys=_env_flag("YUKTI_APPROVERS_ALLOW_SOFTWARE_KEYS")
+        )
+    app.state.approvers = approvers
     app.state.trusted_cert_header = trusted_cert_header
     app.state.cert_principals = dict(cert_principals or {})
     if relays is not None:
@@ -2036,6 +2668,7 @@ def create_app(
                 "present its own credential"
             )
     app.state.relays = relay_map
+    app.state.relay_order = {r: sorted(a) for r, a in relay_map.items()}  # pages of the feed
     targets = (
         dict(instruction_targets)
         if instruction_targets is not None
@@ -2192,7 +2825,7 @@ def create_app(
         real agent traces appear on the dashboard exactly like simulator
         traffic. Returns per-decision counts as receipt.
         """
-        export = await request.json()
+        export = await _json_text(request)
         observations = observations_from_otlp(export)
         limit = request.app.state.state_limits.spans_per_export
         if len(observations) > limit:
@@ -2207,62 +2840,118 @@ def create_app(
         # time window, so the verdict depends neither on how the exporter split
         # the spans into batches nor on the (actor-written) trace ids they carry.
         hub: WebSocketHub = request.app.state.hub
-        # identity from the platform (credential), never from the span's claim
-        principal = _authenticated_principal(request)
         counts: dict[str, int] = {}
         results: list[dict[str, Any]] = []
-        received = float(request.app.state.clock())
-        # the principal's region, from operator configuration (SC7). A relay's
-        # export can carry several agents, so for a relay the region is chosen
-        # per span from the agent it vouches for.
-        relays: dict[str, frozenset[str]] = request.app.state.relays
-        relay_agents = relays.get(normalize_principal(principal)) if principal else None
-        enforcer: Enforcer | None = request.app.state.enforcer
-        instructs = (
-            enforcer is not None
-            and relay_agents is not None
-            and normalize_principal(principal) in enforcer.targets
-        )
-        export_domain = _domain_for(request.app.state, principal)
-        with received_at(received):
-            for obs in observations:
-                domain = export_domain
-                if relay_agents is not None:
-                    vouched, _ = relay_claim(obs.payload, relay_agents)
-                    domain = _domain_for(request.app.state, vouched or principal)
-                live = domain is request.app.state
-                entry, result = await judge_span(
-                    domain, obs, principal, received, relay_agents=relay_agents,
-                    instructs=instructs,
-                    standing=(
-                        functools.partial(_standing_at, enforcer.outbox, at=received)
-                        if instructs and enforcer else None
-                    ),
-                    block_seconds=enforcer.block_seconds if instructs and enforcer else None,
+        app_state = request.app.state
+        received = float(app_state.clock())
+        enforcer: Enforcer | None = app_state.enforcer
+        touched: dict[int, Any] = {}
+        judged: dict[int, dict[str, Any]] = {}  # payloads redacted for their domain
+
+        def route(principal: str | None) -> tuple[frozenset[str] | None, list[Any]]:
+            """The agents this caller may vouch for, and each span's domain."""
+            # the principal's region, from operator configuration (SC7). A relay's
+            # export can carry several agents, so for a relay the region is chosen
+            # per span from the agent it vouches for.
+            relays: dict[str, frozenset[str]] = app_state.relays
+            relay_agents = relays.get(normalize_principal(principal)) if principal else None
+            homes = [_domain_for(app_state, principal)] * len(observations)
+            if relay_agents is not None:
+                homes = [_domain_for(app_state, relay_claim(obs.payload, relay_agents)[0]
+                                     or principal) for obs in observations]
+            touched.clear()
+            touched.update({id(d): d for d in (_domain_for(app_state, principal), *homes)})
+            return relay_agents, homes
+
+        def look_up(group: list[tuple[Observation, Any]], principal: str | None,
+                    credential: str | None = None) -> None:
+            judged.clear()
+            for domain in touched.values():
+                ours = domain.shared is not None and domain.shared.db is app_state.credentials
+                judged.update(_look_up(
+                    domain, [o for o, home in group if home is domain], principal,
+                    received, credential if ours else None))
+
+        async with _in_one_go(app_state) as later:
+            with received_at(received), _unavailable_is_503(), one_request():
+                # identity from the platform (credential), never from the span's claim
+                presumed, credential = _presumed_principal(request)
+                relay_agents, homes = route(presumed)
+                groups = _together(list(zip(observations, homes, strict=True)))
+                look_up(groups[0] if groups else [], presumed, credential)
+                principal = _authenticated_principal(request)
+                if principal != presumed:
+                    # not who it was when last seen: look up again, for the caller it is
+                    relay_agents, homes = route(principal)
+                    groups = _together(list(zip(observations, homes, strict=True)))
+                    look_up(groups[0] if groups else [], principal)
+                instructs = (
+                    enforcer is not None
+                    and relay_agents is not None
+                    and normalize_principal(principal) in enforcer.targets
                 )
-                queued = entry.pop("_instruction", None)
-                if queued is not None and enforcer is not None and principal is not None:
-                    instr, instr_sha = queued
-                    enforcer.issue(
-                        instr, normalize_principal(principal), getattr(domain, "region", None),
-                        str(entry["trace_id"]), instr_sha, received,
-                    )
-                if instructs and enforcer is not None and entry.get("relayed_by"):
-                    # a later call on an instructed pair: its log line is checked
-                    log_object = obs.payload.get("gateway.log_object")
-                    if isinstance(log_object, str):
-                        enforcer.observe_call(
-                            str(entry["authenticated_principal"]),
-                            instruction_target(obs.payload),
-                            log_object,
-                            str(entry["trace_id"]),
+                for n, group in enumerate(groups):
+                    if n:
+                        look_up(group, principal)
+                    prepared, failed = [], None
+                    for obs, domain in group:
+                        try:
+                            prepared.append((domain, await prepare_span(
+                                domain, obs, principal, received, relay_agents=relay_agents,
+                                instructs=instructs, judged=judged.get(id(obs)))))
+                        except StateUnavailable:
+                            raise
+                        except Exception as exc:  # those before it are judged all the same
+                            failed = exc
+                            break
+                    # the reads of all of them, before any is recorded or answered
+                    for domain in touched.values():
+                        if domain.shared is not None:
+                            domain.shared.db.store(domain.shared.scope)
+                    for domain, span in prepared:
+                        entry, result = await decide_span(
+                            domain, span,
+                            standing=(
+                                functools.partial(_standing_at, enforcer.outbox, at=received)
+                                if instructs and enforcer else None
+                            ),
+                            block_seconds=enforcer.block_seconds if instructs and enforcer else None,
                         )
-                kind = "DUPLICATE" if entry.get("duplicate") else str(entry["decision"])
-                counts[kind] = counts.get(kind, 0) + 1
-                results.append(entry)
-                if result is not None and live and hub.client_count:
-                    # a transport, not the record: built only for a listener
-                    await hub.broadcast({"event": "process_result", "data": _result_to_dict(result)})
+                        obs = span.raw
+                        queued = entry.pop("_instruction", None)
+                        if queued is not None and enforcer is not None and principal is not None:
+                            instr, instr_sha = queued
+                            enforcer.issue(
+                                instr, normalize_principal(principal), getattr(domain, "region", None),
+                                str(entry["trace_id"]), instr_sha, received,
+                            )
+                        if instructs and enforcer is not None and entry.get("relayed_by"):
+                            # a later call on an instructed pair: its log line is checked
+                            log_object = obs.payload.get("gateway.log_object")
+                            if isinstance(log_object, str):
+                                enforcer.observe_call(
+                                    str(entry["authenticated_principal"]),
+                                    instruction_target(obs.payload),
+                                    log_object,
+                                    str(entry["trace_id"]),
+                                )
+                        kind = "DUPLICATE" if entry.get("duplicate") else str(entry["decision"])
+                        counts[kind] = counts.get(kind, 0) + 1
+                        results.append(entry)
+                        if result is not None and domain is app_state and hub.client_count:
+                            # a transport, not the record: built only for a listener
+                            later.append(functools.partial(hub.broadcast, {
+                                "event": "process_result", "data": _result_to_dict(result)}))
+                    if failed is not None:
+                        raise failed
+                for domain in touched.values():
+                    if domain.shared is not None:
+                        domain.shared.db.prune(received, window=domain.shared.window,
+                                               span_ttl=domain.seen_spans.ttl, ops=len(observations))
+        # on disk before the caller is told: an answered decision survives a power cut
+        with _unavailable_is_503():
+            for domain in touched.values():
+                await domain.runtime.evidence.sync()
         return {"spans_ingested": len(observations), "decisions": counts, "results": results}
 
     @app.post("/v1/enforcement/acks")
@@ -2302,6 +2991,268 @@ def create_app(
             raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
         return JSONResponse(out, status_code=200)
 
+    @app.get("/readyz")
+    async def ready(request: Request) -> dict[str, Any]:
+        """Can this copy judge and record right now? For a load balancer."""
+        with _unavailable_is_503():
+            domains = getattr(request.app.state, "region_domains", None) or {None: request.app.state}
+            waiting, storage_error = 0, None
+            for dom in domains.values():
+                store = dom.runtime.evidence
+                await store.sync()
+                if isinstance(store, SegmentedEvidenceStore) and store.policy.storage is not None:
+                    waiting += store.waiting
+                    storage_error = storage_error or store.storage_error
+                if dom.shared is not None:
+                    dom.shared.db.in_gap(dom.shared.scope, 0.0)
+        return {"ready": True, "shared_state": request.app.state.shared is not None,
+                # judging goes on while storage is away; an operator must see the backlog
+                # False: the state is on one disk, or a failover can lose its last commits
+                "state_replicated": all(getattr(dom.shared.db, "synchronous", False)
+                                        for dom in domains.values() if dom.shared is not None)
+                and request.app.state.shared is not None,
+                "segments_waiting_for_storage": waiting, "storage_error": storage_error}
+
+    @app.get("/v1/flow-policy")
+    async def flow_policy(
+        request: Request, since: str = "0", after: str = "", limit: int = 0
+    ) -> dict[str, Any]:
+        """What a gateway needs to stop a leak before the call leaves, for the agents
+        this relay may vouch for: where each may send, which data classes it may send
+        out, which it holds, and the held calls a human released. The gateway copies
+        this and decides locally, so Yukti is not on the path of a call. ``since`` (the
+        ``as_of`` of an earlier answer, a string only Yukti reads) returns only agents
+        that changed; ``full`` says that everything is returned instead. ``limit``
+        returns that many agents, in name order, starting behind ``after``; ``next`` is
+        the ``after`` of the page that follows, or null on the last one. Judging waits
+        while an answer is built, so a gateway with many agents asks in pages."""
+        now = float(request.app.state.clock())
+        out: dict[str, Any] = {}
+        incomplete = False
+        window = request.app.state.state_limits.taint_window
+        config = getattr(request.app.state, "region_config", None)
+        domains = [request.app.state] if config is None else \
+            list(request.app.state.region_domains.values())
+        if any(dom.shared is None for dom in domains):
+            raise HTTPException(status_code=409, detail="no shared state: set "
+                                "YUKTI_EVIDENCE_PATH or YUKTI_STATE_PATH")
+        dbs = list({id(dom.shared.db): dom.shared.db for dom in domains}.values())
+        with _unavailable_is_503(), one_request():
+            presumed, credential = _presumed_principal(request)
+            if normalize_principal(presumed or "") not in request.app.state.relays and \
+                    normalize_principal(_authenticated_principal(request) or "") \
+                    not in request.app.state.relays:
+                # the feed can take long to look up: not for whoever asks
+                raise HTTPException(status_code=403, detail="relay credential required")
+            well_formed = re.fullmatch(r"[0-9a-f.-]{1,1000}", since) is not None
+            parts = since.split(".") if well_formed else []
+            # a mark a database did not give out belongs to another one: start again
+            if len(parts) != len(dbs):
+                parts = [""] * len(dbs)
+            marks, changed = [], set()
+            full = False
+            for db, part in zip(dbs, parts, strict=True):
+                mark, gaps, news = db.poll(
+                    [dom.shared.scope for dom in domains if dom.shared.db is db], part, now,
+                    credential if db is request.app.state.credentials else None)
+                marks.append(mark)
+                incomplete = incomplete or any(gaps)
+                full = full or news is None
+                changed |= set().union(*(news or []))
+            relay = _authenticated_principal(request)
+            name = normalize_principal(relay) if relay else ""
+            agents = request.app.state.relays.get(name)
+            if agents is None:
+                raise HTTPException(status_code=403, detail="relay credential required")
+            if not well_formed:
+                raise HTTPException(status_code=422, detail="'since' is not an as_of")
+            order = request.app.state.relay_order[name] if full else sorted(changed & agents)
+            size = min(limit, 5000) if limit > 0 else len(agents)
+            first = bisect.bisect_right(order, after)
+            page = order[first : first + size]
+            by_domain: dict[int, tuple[Any, set[str]]] = {}
+            for agent in page:
+                dom = _domain_for(request.app.state, agent)
+                by_domain.setdefault(id(dom), (dom, set()))[1].add(agent)
+            for dom, names in by_domain.values():
+                db, scope = dom.shared.db, dom.shared.scope
+                held = db.held_by(scope, names, now, now - window)
+                rows = db.envelopes(scope, names)
+                for agent, (digest, doc, _, _) in rows.items():
+                    env = envelope_from_dict({**doc, "agent": agent})
+                    out[agent] = {
+                        "envelope_sha256": digest,
+                        "hosts": egress_hosts(env),
+                        "data_egress_grant": sorted(env.data_egress_grant),
+                        **held[agent],
+                    }
+        return {"v": 1, "as_of": ".".join(marks), "window_seconds": window, "full": full,
+                "history_incomplete": incomplete, "agents": out,
+                "next": page[-1] if first + size < len(order) else None}
+
+    @app.post("/v1/approvals")
+    async def approve(request: Request) -> dict[str, Any]:
+        """A person approves or rejects one held call with their own signing key
+        (:mod:`yukti.serve.approvals`). The signature is the authority; the operator
+        credential only lets the request in. An approval releases that one call at the
+        gateway, once, until it expires; the ledger keeps the signed statement."""
+        _require_operator(request)
+        app_state = request.app.state
+        if app_state.approvers is None:
+            raise HTTPException(status_code=409, detail="no approvers: set YUKTI_APPROVERS_FILE")
+        body = await request.json()
+        statement = body.get("statement") if isinstance(body, dict) else None
+        now = float(app_state.clock())
+        relays: dict[str, frozenset[str]] = app_state.relays
+        named = [
+            *app_state.ingest_principals.values(), *app_state.cert_principals.values(),
+            *relays, *(a for agents in relays.values() for a in agents),
+        ]
+        if isinstance(statement, dict):
+            # also an agent registered while running, known by its envelope
+            who = normalize_principal(statement.get("approver"))
+            dom = _domain_for(app_state, str(statement.get("agent") or ""))
+            if dom.shared is None:
+                raise HTTPException(status_code=409, detail="no shared state to release into")
+            named += dom.shared.db.envelopes(dom.shared.scope, {who})
+        try:
+            ok = await asyncio.to_thread(
+                verify_approval, app_state.approvers, statement, body.get("signature"), now=now,
+                agents={normalize_principal(n) for n in named},
+            )
+        except ApprovalError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+        said = ok.statement
+        agent = normalize_principal(said["agent"])
+        runtime: Runtime = dom.runtime
+        with _unavailable_is_503():
+            item = await runtime.hitl.get(said["intervention_id"])  # type: ignore[attr-defined]
+            if item is None:
+                raise HTTPException(status_code=409, detail="no such open item")
+            if normalize_principal(item.payload.get("agent")) != agent:
+                raise HTTPException(status_code=409, detail="the item is about another agent")
+            release = {
+                "release_id": ok.release_id, "tool": said["tool"], "target": said["target"],
+                "args_sha256": said["args_sha256"], "expires_at": said["expires_at"],
+            }
+
+            shared: SharedDomain = dom.shared
+
+            def let_go() -> bool:
+                return shared.db.add_release(
+                    shared.scope, ok.release_id, agent, release, float(said["expires_at"]), now)
+
+            if item.resolved_at is not None:
+                # the same approval again: finish it if a crash or an error stopped it
+                # between closing the item and releasing the call
+                before = item.resolution or {}
+                if before.get("release_id") == ok.release_id and said["decision"] == "approve" \
+                        and let_go():
+                    return {"release_id": ok.release_id, "decision": said["decision"],
+                            "evidence_sha256": before["evidence_sha256"]}
+                raise HTTPException(status_code=409, detail="no such open item")
+            await _ensure_activation(dom)
+            sha = await runtime.evidence.write(EvidenceRecord(
+                sha256="", trace_id=f"approval-{ok.release_id[:16]}",
+                tier=EvidenceTier.DECISION_GRADE,
+                payload={"human_approval": said, "signature": body["signature"],
+                         "key_type": ok.key_type, "key_fingerprint": ok.fingerprint},
+                timestamp=now,
+                parent_sha256s=[str(item.payload["evidence_sha256"])]
+                if item.payload.get("evidence_sha256") else [],  # a "queue full" item has none
+            ))
+            await runtime.evidence.sync()  # on the record before it takes effect
+            try:
+                await runtime.hitl.resolve(
+                    item.intervention_id,
+                    {"decision": said["decision"], "evidence_sha256": sha,
+                     "release_id": ok.release_id}, said["approver"],
+                )
+            except KeyError as exc:  # another copy resolved it in the meantime
+                raise HTTPException(status_code=409, detail="no such open item") from exc
+            if said["decision"] == "approve":
+                let_go()
+        return {"release_id": ok.release_id, "decision": said["decision"], "evidence_sha256": sha}
+
+    @app.post("/v1/approvals/claim")
+    async def claim(request: Request) -> dict[str, Any]:
+        """A gateway takes a release for one call, before it forwards that call. Only the
+        first claim succeeds, whichever gateway makes it, and it is on the ledger with the
+        request it was used for. Released calls are rare: no other call waits for Yukti."""
+        relay = normalize_principal(_authenticated_principal(request) or "")
+        doc = await _json_text(request)
+        fields = [doc.get(k) if isinstance(doc, dict) else None
+                  for k in ("release_id", "agent", "request_id")]
+        if not all(isinstance(v, str) and 0 < len(v) <= 256 for v in fields):
+            raise HTTPException(status_code=422, detail="release_id, agent and request_id")
+        rid, agent, request_id = str(fields[0]), normalize_principal(fields[1]), str(fields[2])
+        if agent not in request.app.state.relays.get(relay, frozenset()):
+            raise HTTPException(status_code=403, detail="not a relay for this agent")
+        dom = _domain_for(request.app.state, agent)
+        now = float(request.app.state.clock())
+        if dom.shared is None:
+            raise HTTPException(status_code=409, detail="no shared state")
+        with _unavailable_is_503():
+            if not dom.shared.db.claim_release(dom.shared.scope, rid, agent, request_id, now):
+                raise HTTPException(status_code=409, detail="used, expired or unknown")
+            await _ensure_activation(dom)
+            sha = await dom.runtime.evidence.write(EvidenceRecord(
+                sha256="", trace_id=f"release-used-{rid[:16]}", tier=EvidenceTier.DECISION_GRADE,
+                payload={"human_release_used": {"release_id": rid, "agent": agent,
+                                                "request_id": request_id, "gateway": relay}},
+                timestamp=now,
+            ))
+            await dom.runtime.evidence.sync()
+        return {"release_id": rid, "evidence_sha256": sha}
+
+    async def _credential_change(request: Request, revoke: bool) -> dict[str, Any]:
+        operator = _require_operator(request)
+        app_state = request.app.state
+        db: SharedState | None = app_state.credentials
+        if db is None:
+            raise HTTPException(status_code=409, detail="no shared state: set YUKTI_STATE_PATH "
+                                "or YUKTI_EVIDENCE_PATH to manage credentials while running")
+        doc = await request.json()
+        digest = str(doc.get("token_sha256", "")).strip().lower()
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise HTTPException(status_code=422, detail="'token_sha256' must be the token's "
+                                "SHA-256 in hex; never send the token itself")
+        now = float(app_state.clock())
+        principal = str(doc.get("principal", "")).strip()
+        with _unavailable_is_503():
+            if revoke:
+                changed = db.revoke_credential(digest, operator, now)
+            else:
+                if not principal:
+                    raise HTTPException(status_code=422, detail="'principal' is required")
+                if (app_state.operator_principals.match(digest)
+                        or app_state.ingest_principals.match(digest)):
+                    raise HTTPException(status_code=409, detail="this token is already registered")
+                changed = db.add_credential(digest, principal, operator, now)
+                if not changed:
+                    raise HTTPException(status_code=409, detail="this token is already registered "
+                                        "or was revoked; issue a new one")
+            await _ensure_activation(app_state)
+            await app_state.runtime.evidence.write(EvidenceRecord(
+                sha256="", trace_id=f"credential-{digest[:12]}", tier=EvidenceTier.DECISION_GRADE,
+                payload={"credential_change": "revoked" if revoke else "registered",
+                         "principal": principal or None, "credential_id": digest[:16],
+                         "declared_by": operator, "changed": changed},
+                timestamp=now,
+            ))
+            await app_state.runtime.evidence.sync()
+        return {"credential_id": digest[:16], "revoked": revoke, "changed": changed}
+
+    @app.post("/v1/credentials")
+    async def add_credential(request: Request) -> dict[str, Any]:
+        """Register an agent's ingest token, by hash, on every copy at once."""
+        return await _credential_change(request, revoke=False)
+
+    @app.post("/v1/credentials/revoke")
+    async def revoke_credential(request: Request) -> dict[str, Any]:
+        """Revoke any token, by hash, on every copy from its next request."""
+        return await _credential_change(request, revoke=True)
+
     @app.post("/v1/envelopes")
     async def register_envelope(request: Request) -> dict[str, Any]:
         """Declare an agent's sanctioned boundary (its task envelope).
@@ -2321,8 +3272,16 @@ def create_app(
         received = float(request.app.state.clock())
         # an envelope is recorded in the region of the principal it binds (SC7)
         domain = _domain_for(request.app.state, agent)
-        with received_at(received):
-            _, env, digest = await register_envelope_doc(domain, doc, received, declared_by=operator)
+        async with _in_one_go(request.app.state):
+            with received_at(received):
+                _, env, digest = await register_envelope_doc(domain, doc, received, declared_by=operator)
+                shared: SharedDomain | None = domain.shared
+                if shared is not None:
+                    shared.db.put_envelope(
+                        shared.scope, normalize_principal(agent), digest, envelope_to_dict(env),
+                        operator, domain.envelope_evidence, received,
+                    )
+        await domain.runtime.evidence.sync()
         out = {
             "agent": agent,
             "envelope": envelope_to_dict(env),
@@ -2338,6 +3297,12 @@ def create_app(
         domains = getattr(request.app.state, "region_domains", None) or {"": request.app.state}
         envelopes: dict[str, TaskEnvelope] = {}
         for dom in domains.values():
+            if dom.shared is not None:
+                envelopes.update({
+                    agent: envelope_from_dict({**doc, "agent": agent})
+                    for agent, (_, doc, _, _) in dom.shared.db.envelopes(dom.shared.scope).items()
+                })
+                continue
             envelopes.update(cast("dict[str, TaskEnvelope]", dom.envelopes))
         return {agent: envelope_to_dict(env) for agent, env in sorted(envelopes.items())}
 

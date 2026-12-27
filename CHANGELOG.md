@@ -4,6 +4,15 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+- Documentation: the README now says near the top what blocks a call (the gateway) and
+  what detects one (Yukti), and quotes the committed ingest benchmark. It and the roadmap
+  still listed the gateway's acknowledgement as future work, although 0.7.0 built it; both
+  are corrected. The opening question no longer says "a thousand agents per second", a
+  rate never shown for a fleet. No code changed.
+- Documentation update: the README said Sakshi's ten operator-gap runs were judged after
+  the agent finished. Sakshi 0.2.0 re-recorded them with Yukti asked before each action,
+  and the README now says so. This repository's own live-agent example is still judged
+  after the run. No code changed.
 - Documentation correction: the README, VERIFY, the roadmap and the live-agent example
   said real Claude runs were "judged live" or "governed live". The runs, the engine and
   the verdicts are real, but the engine judges a run's actions after the agent has
@@ -13,8 +22,53 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   engine was right. One (E5) expected a single delivery attempt, which held only if 21
   requests finished before the next delivery pass; two (R5, X8) had a half-second limit.
   They now check the order of events. The engine is unchanged.
+- `make-public-snapshot.sh` stopped partway on a Mac's own bash 3.2 when no denylist
+  existed, and still exited 0. It now runs there, and any early stop exits non-zero.
 - The README number gate names the failing tests when its run of the suite is not green.
   It used to print only the count, and on 2026-12-23 that hid which test had failed.
+
+## [0.8.0] - unreleased
+
+The reasons are in [decision 0003](docs/decisions/0003-production-state.md). An outside
+review and our own probes showed that 0.7.1 let leaks through after a restart, across two
+copies, and when one agent handed data to another.
+
+- **Restart and copies.** What each agent has read, its envelope, sessions and the human
+  queue are kept in a state file that several copies on one host can share. Each copy keeps
+  its own ledger; two copies on one ledger are refused.
+- **Copies on several hosts.** `YUKTI_STATE_URL` keeps the state in Postgres instead of a
+  file (`pip install 'yukti[postgres]'`). Lost commits after a failover are noticed and send
+  every egress to a human; [decision 0004](docs/decisions/0004-several-hosts.md) lists what
+  was tested and what was not.
+- A request asks the database for all it needs in one trip and commits its reads in another,
+  however many spans it holds. Before, every span waited several times.
+  Decision 0004 has the counts.
+- Slack and the dashboard are told after a request is judged, not in the middle of it.
+- An agent named by a number, or nested very deep, is found as the one work is handed to.
+- Any request that needs the state or the ledger while it is unavailable gets a 503 with
+  `Retry-After`. Some got a 500, among them every request whose token had to be looked up.
+- **Data between agents.** A span can name a shared `resource` with `access` read or write,
+  and a hand-off names its `child_agent`. An agent that receives data it may not send out
+  is held for a human (GATE) when it sends. Its own reads still give DENY.
+- **Policy for the gateway.** `GET /v1/flow-policy` tells a gateway where each agent may
+  send, what it holds and which held calls were released, so the gateway can stop the first
+  bad call without asking Yukti. Yukti still blocks nothing itself. The answer comes in
+  pages; finding what changed does not get slower with more agents.
+- **Signed human approval.** `POST /v1/approvals` accepts an SSH signature by a listed
+  approver over one exact call. A gateway claims it at `POST /v1/approvals/claim`, which
+  succeeds once across all gateways. It expires within 15 minutes. Keys that
+  are not hardware-backed are refused unless a setting allows them.
+- **Ledger in segments (off by default).** A ledger can be cut into sealed files, stored in
+  a bucket that refuses deletion, and verified from there. The open file and segments not
+  yet stored exist only on the local disk.
+- An input record keeps the one agent its relay vouched for, not the relay's whole list of
+  agents. A relay for 1,000 agents had made every record carry 1,000 names.
+- A review before release found ten ways past the first version of the above. All are fixed
+  and each has a test; decision 0003 names the worst.
+- `/v1/traces` answers 422, not 500, for a body that is not JSON or holds text that cannot
+  be stored.
+- Not solved: agents a relay may vouch for are read at start,
+  so adding one needs a restart; an old state file put back by hand is not detected (Postgres: it is, while a copy runs).
 
 ## [0.7.1] - 2026-12-22
 

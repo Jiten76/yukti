@@ -196,7 +196,7 @@ def test_h5_resent_later_call_is_checked_once(ledger: Path) -> None:
         _step(c)
         # resent after the duplicate window: judged again as a new input
         clock.t += 3600
-        c.app.state.seen_spans = type(c.app.state.seen_spans)(max_spans=10, ttl=1)  # type: ignore[attr-defined]
+        c.app.state.seen_spans.ttl = 1  # type: ignore[attr-defined]
         again = _later(c, late, outcome="forwarded")
         assert not again.get("duplicate")
         _step(c)

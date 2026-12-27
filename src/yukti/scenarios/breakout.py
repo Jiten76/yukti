@@ -199,6 +199,14 @@ def _host_in(value: str | None, allow: frozenset[str]) -> bool:
     return False
 
 
+def egress_hosts(env: TaskEnvelope) -> list[dict[str, Any]]:
+    """The envelope's egress allowlist, resolved for another enforcement point: each
+    host, and whether its subdomains are allowed too. The public-suffix decision is
+    made here, so a gateway needs no suffix list and cannot disagree with it."""
+    hosts = {h for h in map(_host_entry, env.egress_allowlist) if h is not None}
+    return [{"host": h, "subdomains": not _is_public_suffix(h)} for h in sorted(hosts)]
+
+
 # ── the breakout patterns (the five tiles each mapped to an incident) ─────────
 
 _DURABLE_WRITES = {"repo_write", "package_publish"}
