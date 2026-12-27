@@ -31,7 +31,7 @@ if not POSTGRES:
     pytest.skip("set YUKTI_TEST_POSTGRES_URL to test on Postgres", allow_module_level=True)
 
 import psycopg
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from yukti.serve import postgres_state
 from yukti.serve.postgres_state import PostgresState, _check_transport
@@ -676,7 +676,7 @@ def test_a_server_that_answers_but_cannot_be_used_is_not_tried_again_first(
 
     monkeypatch.setattr(PostgresState, "_check", picky)
     port = str(conninfo_to_dict(url)["port"])
-    both = url.replace(f"@127.0.0.1:{port}", f"@localhost:{port},127.0.0.1:{port}")
+    both = make_conninfo(url, host="localhost,127.0.0.1", port=f"{port},{port}")
     seen = set()
     for _ in range(12):
         asked.clear()
