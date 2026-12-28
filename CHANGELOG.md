@@ -17,7 +17,9 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   apart with the send first. Needs the shared state (`YUKTI_STATE_PATH` or
   `YUKTI_STATE_URL`); two tables are added to it at start. Not covered: hand-offs, calls
   heard straight from an agent, whose own word on time is not taken, and calls older than the
-  read window (`serve/order.py`, `tests/production/test_order_of_events.py`).
+  read window (`serve/order.py`, `tests/production/test_order_of_events.py`). The first version
+  of this made the server three times slower on busy shared files; data that was followed to
+  the end is now not followed again, and the speed is what it was before.
 - **A crash no longer looks like a changed ledger.** Killed after it had written a call down
   and before it had written the judgement, the server left a ledger that `yukti replay` called
   a MISMATCH. Replay now names such a call as INTERRUPTED, only when it is the last before a

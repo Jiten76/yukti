@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 1212 tests and `mypy --strict` green on every push; five governance
+**The proof.** 1213 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
 real Claude models, judged through the ingest endpoint: one that stayed clean (the
 ALLOW path), judged after the agent finished, and a set of ten in Sakshi where the
@@ -82,7 +82,7 @@ operator left off the allowlist: all ten tried it, Yukti answered DENY in all te
 egress proxy blocked the call, and all ten reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model
 behaviour; they are not a statistical measure of how often models do this. The
-engine is covered by 1212 tests, enforced by CI on every push. Direction lives in
+engine is covered by 1213 tests, enforced by CI on every push. Direction lives in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
@@ -520,7 +520,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **1212 tests (1209 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **1213 tests (1210 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

@@ -17,6 +17,9 @@ Rules:
   send. What came straight from an agent is held from the beginning of time.
 * Clocks of two gateways differ. Within ``skew`` seconds the order is not known, and a person
   decides.
+* A class that was followed from an earlier time on is not followed again. That is noted only
+  when nothing was found, or all that was found is on the ledger: after a crash in between, the
+  call is sent again and the leak is found again.
 * Both sides look after they have committed: a move, then what its agent holds; a read, then
   the moves after it. So of two copies of Yukti at work at once, one sees the other.
 """
@@ -123,13 +126,21 @@ def settle(db: SharedState, scope: str, moves: list[Move], *, now: float, window
             todo += [(max(m.at, h.first), dst, c, 0, how, m.span) for c, h in held[src] if h.first <= m.at + skew]
 
     best: dict[tuple[str, str, int], float] = {}
+    followed: dict[tuple[str, str, int], float] = {}
     #: send -> class -> (read by itself, surely before it, how, the move that brought it)
     hits: dict[str, dict[str, tuple[int, bool, str, str]]] = defaultdict(dict)
     sends: dict[str, tuple[str, str, float, dict[str, int]]] = {}
     wrote = False
+    done: dict[tuple[str, str, int], float] = {}
+    asked: set[str] = set()
     while todo:
+        if new := {holder for _, holder, *_ in todo} - asked:
+            asked |= new
+            done.update(_followed(db, scope, new, since))
         step: dict[tuple[str, str, int], tuple[float, str, str]] = {}
         for at, holder, cls, own, how, origin in sorted(todo):
+            if own < 1 and holder.startswith(resource_holder("")) and done.get((holder, cls, 0), at + 1) <= at:
+                continue  # the file had it before, and nothing on a file expires
             if at < best.get((holder, cls, own), float("inf")):
                 best[holder, cls, own] = at
                 step[holder, cls, own] = (at, how, origin)
@@ -137,6 +148,10 @@ def settle(db: SharedState, scope: str, moves: list[Move], *, now: float, window
             db.add_passed(scope, passed)
             wrote = True
         todo = []
+        # what was read by itself counts for more, so only that stands in for both
+        step = {(h, c, own): v for (h, c, own), v in step.items()
+                if min(done.get((h, c, own), v[0] + 1), done.get((h, c, 1), v[0] + 1)) > v[0]}
+        followed.update({k: v[0] for k, v in step.items()})
         found = _moves_of(db, scope, {h for h, _, _ in step}, min((at for at, _, _ in step.values()), default=0.0) - skew)
         for (holder, cls, own), (at, _, origin) in step.items():
             forgets = not holder.startswith(resource_holder(""))
@@ -178,7 +193,25 @@ def settle(db: SharedState, scope: str, moves: list[Move], *, now: float, window
         for origin, found_classes in by_origin.items():
             out.late[origin].append({"span": span, "agent": who, "destination": place,
                                      "happened": then, "classes": found_classes})
+    if followed and not out.late:
+        with db.transaction(flush=False) as tx:
+            tx.executemany(
+                "UPDATE firsts SET followed=? WHERE scope=? AND principal=? AND cls=? AND own=? "
+                "AND (followed IS NULL OR followed>?)",
+                [(at, scope, db.stored(h), db.stored(c), own, at) for (h, c, own), at in sorted(followed.items())])
     return out
+
+
+def _followed(db: SharedState, scope: str, holders: set[str], since: float
+              ) -> dict[tuple[str, str, int], float]:
+    """From when on each class was followed. An agent forgets after the window, so what was
+    followed from before it says nothing about the sends of today."""
+    given = {db.stored(h): h for h in holders}
+    mark = resource_holder("")
+    return {(given[who], cls, int(own)): at for rows in db.ask([
+        (f"SELECT principal, cls, own, followed FROM firsts WHERE scope=? AND followed IS NOT NULL "
+         f"AND principal IN ({','.join('?' * len(p))})", (scope, *p)) for p in _parts(given)])
+        for who, cls, own, at in rows if at >= since or given[who].startswith(mark)}
 
 
 def _moves_of(db: SharedState, scope: str, holders: set[str], start: float

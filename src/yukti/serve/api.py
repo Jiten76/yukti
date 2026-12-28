@@ -1422,6 +1422,8 @@ def _settle(state: Any, spans: list[_Prepared], at: float) -> None:
                     late.append({"span": f["span"], "agent": f["agent"], "destination": f["destination"],
                                  "happened": f["happened"], "decision": "DENY" if sure else "GATE",
                                  "data_classes": which})
+            if granted := {c for c in f["classes"] if c not in loose}:
+                order.answer(shared.db, shared.scope, {f["span"]: dict.fromkeys(granted, 2)})
         if late:
             span.facts["late"] = late
 

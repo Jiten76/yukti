@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 
-from tests.production.harness import OPERATOR, Node, lose_state
+from tests.production.harness import OPERATOR, Node, lose_state, open_state
+from yukti.serve import order
 from yukti.serve.replay import replay_ledger
 
 GATEWAY = {"Authorization": "Bearer gw-token"}
@@ -186,3 +187,38 @@ def test_a_restart_keeps_the_order(pair: tuple[Node, Node], lose: bool) -> None:
     after = hear(a, send(0, t), file(3, t + 40, "read"), send(3, t + 50))
     # with history lost every send goes to a person for a while; none is called a leak
     assert [r["decision"] for r in (after[0], after[2])] == (["GATE", "GATE"] if lose else ["ALLOW", "ALLOW"])
+
+
+def test_a_crash_before_the_finding_is_written_does_not_lose_it(tmp_path: Path) -> None:
+    """The server stops after it followed the data and before the ledger has the finding. The
+    gateway sends the call again, perhaps to another copy, and the leak must be found again."""
+    db, t = open_state(tmp_path / "state.db"), time.time() - 60
+    where = {"now": time.time(), "window": 3600.0, "skew": 1.0}
+    leak = order.Move("leak", "agent-1", "send", t + 5, "reports.corp.example")
+    chain = [order.Move("p", "agent-0", "put", t + 2, "f"), order.Move("g", "agent-1", "take", t + 3, "f")]
+    assert not order.settle(db, "s", [*chain, leak], **where).late
+    read = order.Move("r", "agent-0", "read", t, classes=["pii.customer_records"])
+
+    def heard() -> dict[str, list[dict[str, Any]]]:
+        db.add_reads("s", [("agent-0", "pii.customer_records", time.time(), "r")], first=t)
+        return dict(order.settle(db, "s", [read], **where).late)
+
+    for _ in range(3):
+        assert [f["span"] for f in heard()["r"]] == ["leak"]
+    order.answer(db, "s", {"leak": {"pii.customer_records": 1}})  # now the ledger has it
+    assert heard() == {}
+    assert db.query("SELECT COUNT(*) FROM firsts WHERE followed IS NOT NULL")[0][0] == 3
+    # the same class again costs no walk through all that happened since: without this the
+    # server was three times slower, and slower with every call it kept
+    with pytest.MonkeyPatch.context() as mp:
+        walked: list[set[str]] = []
+        real = order._moves_of
+        mp.setattr(order, "_moves_of", lambda d, s, holders, start: walked.append(holders) or real(d, s, holders, start))
+        assert heard() == {}
+        assert walked == [set()]
+    # and an earlier read is followed all the same
+    early = order.Move("e", "agent-1", "read", t + 1, classes=["pii.customer_records"])
+    db.add_reads("s", [("agent-1", "pii.customer_records", time.time(), "e")], first=t + 1)
+    got = order.settle(db, "s", [early], **where).late["e"]
+    assert got[0]["classes"]["pii.customer_records"][:2] == [1, True], "it had read it itself"
+    db.close()

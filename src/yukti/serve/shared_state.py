@@ -49,9 +49,11 @@ CREATE TABLE IF NOT EXISTS reads (
   scope TEXT, principal TEXT, cls TEXT, own INTEGER, at REAL NOT NULL, run TEXT NOT NULL,
   PRIMARY KEY (scope, principal, cls, own)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS reads_at ON reads (at);
--- when a holder first had a class: a gateway's time, or 0 when only an agent says so
+-- when a holder first had a class: a gateway's time, or 0 when only an agent says so.
+-- followed: from when on all it did with the class is known and answered (order.py)
 CREATE TABLE IF NOT EXISTS firsts (
   scope TEXT, principal TEXT, cls TEXT, own INTEGER, first REAL NOT NULL, at REAL NOT NULL,
+  followed REAL,
   PRIMARY KEY (scope, principal, cls, own)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS firsts_at ON firsts (at);
 -- calls gateways saw, by when they happened (order.py)
@@ -586,7 +588,7 @@ class SharedState:
                     [(scope, *row) for row in sorted(reads)],
                 )
                 db.executemany(
-                    "INSERT INTO firsts VALUES (?,?,?,?,?,?) ON CONFLICT (scope, principal, cls, own) "
+                    "INSERT INTO firsts VALUES (?,?,?,?,?,?,NULL) ON CONFLICT (scope, principal, cls, own) "
                     "DO UPDATE SET first = CASE WHEN excluded.first < firsts.first THEN excluded.first "
                     "ELSE firsts.first END, at = CASE WHEN excluded.at > firsts.at THEN excluded.at "
                     "ELSE firsts.at END",
