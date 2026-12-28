@@ -44,9 +44,11 @@ SAFEGUARDS: dict[str, tuple[str, str, str]] = {
 #: the setup in which each can be seen, when one server is not enough
 WHERE = {"reads stored for all copies": SETUPS[3], "history lost with the state": GONE}
 
+CONTROL = "nothing removed"
+
 
 def missed(name: str) -> tuple[str, bool, str]:
-    file, old, new = SAFEGUARDS[name]
+    file, old, new = SAFEGUARDS.get(name, (B, "", ""))
     with tempfile.TemporaryDirectory() as d:
         skip = shutil.ignore_patterns("__pycache__")
         shutil.copytree(ROOT / "src", Path(d) / "src", ignore=skip)
@@ -55,8 +57,9 @@ def missed(name: str) -> tuple[str, bool, str]:
         (Path(d) / "tests/__init__.py").touch()
         target = Path(d) / "src/yukti" / file
         text = target.read_text()
-        assert text.count(old) == 1, f"{name}: the safeguard's text was found {text.count(old)} times"
-        target.write_text(text.replace(old, new))
+        assert name == CONTROL or text.count(old) == 1, f"{name}: the safeguard's text was found {text.count(old)} times"
+        if name != CONTROL:
+            target.write_text(text.replace(old, new))
         p = subprocess.run([sys.executable, "-m", "tests.generated.drive", "--worlds", "250",
                             "--setups", WHERE.get(name, SETUPS[0])], check=False,
                            cwd=d, text=True, capture_output=True,
@@ -66,6 +69,9 @@ def missed(name: str) -> tuple[str, bool, str]:
 
 
 if __name__ == "__main__":
+    _, passed, detail = missed(CONTROL)
+    if not passed or detail:  # a broken copy must not look like a noticed removal
+        raise SystemExit(f"the copy with nothing removed does not pass: {detail}")
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(missed, SAFEGUARDS))
     for name, unnoticed, detail in results:
