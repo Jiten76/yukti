@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Yukti - patterns, flows, decisions</title>
-  <link rel="stylesheet" href="/static/platinum.css?v=2">
+  <link rel="stylesheet" href="/static/platinum.css?v=3">
 </head>
 <body>
   <header class="app-header">
@@ -24,6 +24,15 @@
       </div>
     </div>
   </header>
+
+  <form class="signin" id="signin" hidden>
+    <label for="signin-token">This server shows agent data to operators only. Enter an operator token.</label>
+    <div class="signin-row">
+      <input type="password" id="signin-token" autocomplete="off" spellcheck="false" required>
+      <button type="submit">Open</button>
+    </div>
+    <p class="signin-note" id="signin-note" role="status">It is kept in this tab's memory and asked for again after a reload.</p>
+  </form>
 
   <main class="app-grid">
     <!-- Fleet aggregate (top zone) -->
@@ -89,6 +98,6 @@
   </main>
 
   <script src="/static/platinum.js?v=2"></script>
-  <script src="/static/dashboard.js?v=2"></script>
+  <script src="/static/dashboard.js?v=3"></script>
 </body>
 </html>

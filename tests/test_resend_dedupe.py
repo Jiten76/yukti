@@ -59,7 +59,7 @@ def _gated_span(target: str = "payroll-db") -> dict[str, Any]:
 
 def test_exporter_retry_is_idempotent(client: TestClient) -> None:
     export = _export(_gated_span())
-    with client.websocket_connect("/ws/stream") as ws:
+    with client.websocket_connect("/ws/stream", headers=OPERATOR_HEADERS) as ws:
         first = client.post("/v1/traces", json=export, headers=AUTH).json()
         ws.receive_json()
         after_first = _state(client)

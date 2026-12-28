@@ -441,7 +441,7 @@ def test_every_request_is_refused_and_none_breaks_while_the_database_is_gone(
         agent = {"Authorization": "Bearer tok-0"}
         for method, path, headers, doc in (
             ("POST", "/v1/traces", agent, body), ("POST", "/v1/envelopes", OPERATOR, {"agent": "x"}),
-            ("GET", "/v1/flow-policy", agent, None), ("GET", "/api/actions/pending", {}, None),
+            ("GET", "/v1/flow-policy", agent, None), ("GET", "/api/actions/pending", OPERATOR, None),
             ("GET", "/readyz", {}, None),
         ):
             r = node.http.request(method, path, headers=headers, json=doc)

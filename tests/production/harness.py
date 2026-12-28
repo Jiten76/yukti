@@ -166,7 +166,7 @@ class Node:
 
     def pending(self) -> int:
         assert self.http is not None
-        return int(self.http.get("/api/actions/pending").json()["total"])
+        return int(self.http.get("/api/actions/pending", headers=OPERATOR).json()["total"])
 
 
 def export(agent: str, *, span_id: str | None = None, trace: str | None = None,

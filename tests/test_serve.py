@@ -27,7 +27,7 @@ from yukti.serve.patterns import (
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     app = create_app(run_simulator=False)
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:  # the local demo
         yield c
 
 

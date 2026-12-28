@@ -394,7 +394,7 @@ def test_x6_refused_lift_goes_to_a_human(ledger: Path) -> None:
         iid = _instructed(c, "e3" * 16)
         c.post("/v1/enforcement/lifts", headers=OPERATOR, json={"instruction_id": iid, "reason": "r"})
         _step(c)
-        pending = json.dumps(c.get("/api/actions/pending").json())
+        pending = json.dumps(c.get("/api/actions/pending", headers=OPERATOR).json())
     finally:
         c.__exit__(None, None, None)
     (delivery,) = _keyed(ledger, "enforcement_lift_delivery")

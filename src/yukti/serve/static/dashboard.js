@@ -392,7 +392,7 @@
 
   async function showFlowDetail(flowId) {
     try {
-      const resp = await fetch(`/api/flows/${encodeURIComponent(flowId)}`);
+      const resp = await api(`/api/flows/${encodeURIComponent(flowId)}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       openDetail(`flow · ${flowId}`, renderFlowDetailBody(data));
@@ -421,7 +421,7 @@
 
   async function showActionDetail(interventionId) {
     try {
-      const resp = await fetch(`/api/actions/${encodeURIComponent(interventionId)}`);
+      const resp = await api(`/api/actions/${encodeURIComponent(interventionId)}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       openDetail(`action · ${interventionId}`, renderActionDetailBody(data));
@@ -515,9 +515,63 @@
     }
   }
 
+  /* ---------------- Operator credential ----------------
+     A server with credentials configured shows agent data to an operator only. The token
+     lives in this variable and nowhere else: not in the URL, a cookie or browser storage. */
+  let token = "";
+  let signedOut = false;
+
+  async function api(path, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(path, { ...options, headers });
+    if ((resp.status === 401 || resp.status === 403) && path !== "/api/mode") askForToken(resp.status);
+    return resp;
+  }
+
+  // The panels are hidden too: empty ones would say that nothing needs attention.
+  function showSignIn(on) {
+    P.must("#signin").hidden = !on;
+    P.must(".app-grid").hidden = on;
+  }
+
+  function askForToken(status) {
+    if (token) {
+      P.must("#signin-note").textContent = status === 403
+        ? "That token belongs to an agent. An operator token is needed."
+        : "The server did not accept that token.";
+    }
+    token = "";
+    signedOut = true;
+    setStatus("disconnected", "operator token needed");
+    showSignIn(true);
+  }
+
+  async function signIn(ev) {
+    ev.preventDefault();
+    const field = P.must("#signin-token");
+    token = field.value.trim();
+    field.value = "";
+    signedOut = false;
+    await fetchFleetSummary();
+    if (signedOut) return;
+    showSignIn(false);
+    await fetchPendingActions();
+    connectWebSocket();
+  }
+
+  function streamProtocols() {
+    if (!token) return ["yukti"];
+    const bytes = String.fromCharCode(...new TextEncoder().encode(token));
+    const encoded = btoa(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return ["yukti", `yukti.bearer.${encoded}`];
+  }
+
   async function fetchPendingActions() {
+    if (signedOut) return;
     try {
-      const resp = await fetch("/api/actions/pending?limit=200");
+      const resp = await api("/api/actions/pending?limit=200");
+      if (!resp.ok) return;
       const data = await resp.json();
       state.actions = new Map((data.items || []).map(it => [it.intervention_id, it]));
       state.counts.actions = data.total;
@@ -529,8 +583,10 @@
   }
 
   async function fetchFleetSummary() {
+    if (signedOut) return;
     try {
-      const resp = await fetch("/api/fleet/summary");
+      const resp = await api("/api/fleet/summary");
+      if (!resp.ok) return;
       const s = await resp.json();
       state.summary = s;
       state.counts.flows = s.total_flows;
@@ -586,16 +642,26 @@
       `<div class="flow-bars">${flowRows}</div></div>`;
   }
 
+  let stream = null;
+
+  async function reconnect() {
+    await fetchFleetSummary(); // a credential that no longer holds asks for a new one here
+    if (!signedOut) connectWebSocket();
+  }
+
   function connectWebSocket() {
+    if (stream && stream.readyState <= WebSocket.OPEN) return;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/ws/stream`;
     setStatus("connecting", "connecting…");
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, streamProtocols());
+    stream = ws;
 
     ws.onopen = () => setStatus("live", "live");
     ws.onclose = () => {
+      if (signedOut) return;
       setStatus("disconnected", "disconnected - retrying");
-      setTimeout(connectWebSocket, 2000);
+      setTimeout(reconnect, 2000);
     };
     ws.onerror = (e) => console.error("ws error", e);
     ws.onmessage = (msg) => {
@@ -620,6 +686,7 @@
       if (id) showFlowDetail(id);
     });
     P.must("#detail-close").addEventListener("click", closeDetail);
+    P.must("#signin").addEventListener("submit", signIn);
 
     P.must("#filter-type").addEventListener("change", (ev) => {
       state.filter.flowType = ev.target.value;
@@ -649,7 +716,7 @@
       const mode = ev.target.value;
       modeSel.disabled = true;
       try {
-        const resp = await fetch("/api/mode", {
+        const resp = await api("/api/mode", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode }),
@@ -765,7 +832,7 @@
     wireEvents();
     await fetchFleetSummary();
     await fetchPendingActions();
-    connectWebSocket();
+    if (!signedOut) connectWebSocket();
   }
 
   if (document.readyState === "loading") {

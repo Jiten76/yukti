@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 from tests.test_enforcement_instructions import (
     APPLIED,
+    OPERATOR,
     Clock,
     FakeGateway,
     FakeLog,
@@ -51,7 +52,7 @@ def _world(log: FakeLog, clock: Clock | None = None, gw: FakeGateway | None = No
 
 
 def _pending(c: TestClient) -> list[dict[str, Any]]:
-    return list(c.get("/api/actions/pending").json()["items"])
+    return list(c.get("/api/actions/pending", headers=OPERATOR).json()["items"])
 
 
 # H1 ─────────────────────────────────────────────────────────────────────────

@@ -4,6 +4,18 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+- **Reading takes an operator credential.** `GET /v1/envelopes`, every `/api/` page except
+  `/api/meta`, and the live stream answered anyone who could reach the port, also with
+  credentials configured. They now follow the rules for declaring an envelope: an
+  operator token, 403 for an agent's own, 401 otherwise. A revoked operator loses an open
+  stream within 30 seconds. With no credential configured at all they answer this computer
+  only. The dashboard asks for the token. **Anything that reads these must now send
+  one.** Found by an outside AI review on 2026-12-27 and reproduced
+  (`tests/test_read_access.py`).
+- Documentation corrections from the same review: SR 11-7 is no longer cited (SR 26-2
+  replaced it, and it leaves generative and agentic AI out of its scope); the README said the oracle
+  results were still held, although they were published on 2026-12-25; the opening
+  text of `serve/api.py` said no endpoint had any login.
 - Documentation: the README now says near the top what blocks a call (the gateway) and
   what detects one (Yukti), and quotes the committed ingest benchmark. It and the roadmap
   still listed the gateway's acknowledgement as future work, although 0.7.0 built it; both

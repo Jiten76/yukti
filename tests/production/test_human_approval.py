@@ -36,7 +36,7 @@ def world(tmp_path: Path) -> Iterator[dict[str, Any]]:
     node.read(0)
     assert node.egress(0)["decision"] == "DENY"
     assert node.http is not None
-    item = node.http.get("/api/actions/pending").json()["items"][0]
+    item = node.http.get("/api/actions/pending", headers=OPERATOR).json()["items"][0]
     yield {"node": node, "dir": tmp_path, "item": item["intervention_id"], "signers": signers}
     node.stop()
 

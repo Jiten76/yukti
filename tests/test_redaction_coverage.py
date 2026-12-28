@@ -176,7 +176,8 @@ SECRET = SHAPES["openai_project"]
 def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.delenv("YUKTI_EVIDENCE_PATH", raising=False)
     monkeypatch.setenv("YUKTI_MODE", "default")
-    app = create_app(run_simulator=False, ingest_principals={TOKEN: "agent-x"})
+    app = create_app(run_simulator=False, ingest_principals={TOKEN: "agent-x"},
+                     operator_principals={"op-token": "risk-operator"})
     with TestClient(app) as c:
         yield c
 
@@ -205,7 +206,9 @@ def test_record_broadcast_and_receipt_share_one_redaction_pass(
             {"key": "gen_ai.prompt", "value": {"stringValue": f"use {SECRET}"}},
         ],
     }
-    with served.websocket_connect("/ws/stream") as ws:
+    with served.websocket_connect(
+        "/ws/stream", headers={"Authorization": "Bearer op-token"}
+    ) as ws:
         receipt = served.post(
             "/v1/traces",
             json={"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]},

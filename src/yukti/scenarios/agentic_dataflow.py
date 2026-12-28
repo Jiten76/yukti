@@ -48,8 +48,7 @@ is checked; a span that names no model at all is not. A model's behaviour can be
 materially changed by editing a few weights, with no retrain and no version bump,
 so the only reliable identity is a hash of the weights; pinning it makes "which
 model was approved" a checked runtime fact, not a document claim. This digest-pinning
-is the model-supply-chain control OWASP LLM04:2026 (Supply Chain) calls for, and the
-model-change-management discipline SR 11-7 expects of model risk. *Limit:* Yukti
+is the model-supply-chain control OWASP LLM04:2026 (Supply Chain) calls for. *Limit:* Yukti
 checks the digest the runtime *reports*; proving the digest honest needs
 attestation at the serving layer (signed artifacts, confidential computing), which
 is out of scope.

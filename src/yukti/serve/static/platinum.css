@@ -622,3 +622,36 @@ code, .mono { font-family: var(--font-mono); font-size: 12px; }
 .flow-bar{height:6px;border-radius:3px;background:rgba(255,255,255,0.06);overflow:hidden}
 .flow-bar i{display:block;height:100%;background:var(--accent,#22d3ee);border-radius:3px}
 .flow-n{color:var(--fg-muted);text-align:right}
+
+/* ---------------- Operator sign-in ---------------- */
+.signin {
+  max-width: 560px;
+  margin: var(--s-6) auto;
+  padding: var(--s-5);
+  background: var(--bg-elev-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+}
+.signin[hidden], .app-grid[hidden] { display: none; }
+.signin-row { display: flex; gap: var(--s-2); margin: var(--s-3) 0; }
+.signin input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--s-2) var(--s-3);
+  background: var(--bg-base);
+  color: var(--fg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  font: inherit;
+}
+.signin button {
+  padding: var(--s-2) var(--s-4);
+  background: var(--accent-strong);
+  color: var(--bg-base);
+  border: 0;
+  border-radius: var(--r-sm);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.signin-note { margin: 0; font-size: 13px; color: var(--fg-muted); }

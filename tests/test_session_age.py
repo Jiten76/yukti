@@ -162,7 +162,7 @@ def test_served_session_finding_is_evidenced_once_and_counted(
     )
     try:
         results = _steady(c, now, 30, 10.0)
-        kri = c.get("/api/kri").json()["sessions"]
+        kri = c.get("/api/kri", headers=OPERATOR_HEADERS).json()["sessions"]
     finally:
         c.__exit__(None, None, None)
     flagged = [r for r in results if "session_age_exceeded" in r]
@@ -193,7 +193,7 @@ def test_owner_sets_idle_and_maximum_by_env(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("YUKTI_SESSION_IDLE_SECONDS", "120")
     monkeypatch.setenv("YUKTI_SESSION_MAX_SECONDS", "900")
     monkeypatch.setenv("YUKTI_MODE", "dataflow")
-    with TestClient(create_app(run_simulator=False)) as c:
+    with TestClient(create_app(run_simulator=False), client=("127.0.0.1", 50000)) as c:
         kri = c.get("/api/kri").json()["sessions"]
     assert kri["session_idle_seconds"] == 120.0 and kri["session_max_seconds"] == 900.0
 

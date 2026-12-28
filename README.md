@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 1063 tests and `mypy --strict` green on every push; five governance
+**The proof.** 1089 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
 real Claude models, judged through the ingest endpoint: one that stayed clean (the
 ALLOW path), judged after the agent finished, and a set of ten in Sakshi where the
@@ -82,7 +82,7 @@ operator left off the allowlist: all ten tried it, Yukti answered DENY in all te
 egress proxy blocked the call, and all ten reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model
 behaviour; they are not a statistical measure of how often models do this. The
-engine is covered by 1063 tests, enforced by CI on every push. Direction lives in
+engine is covered by 1089 tests, enforced by CI on every push. Direction lives in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
@@ -167,8 +167,8 @@ delegation to a child with no operator-declared envelope is routed to a human
 the envelope does not pin (`model_allowlist`): a model can be materially changed by
 editing a few weights with no retrain and no version bump, so the reliable identity
 is the digest, not the name. This weight-digest pinning is the model-supply-chain
-control OWASP LLM04:2026 (Supply Chain) calls for, and the model-change-management
-discipline SR 11-7 expects of model risk. It is active only when the envelope pins a
+control OWASP LLM04:2026 (Supply Chain) calls for: a changed model is noticed, not
+assumed approved. It is active only when the envelope pins a
 `model_allowlist` (an unpinned agent is ungoverned on model identity) and only a
 span that reports running a model is checked.
 → [`examples/agent-breakout`](examples/agent-breakout/)
@@ -331,6 +331,16 @@ credential configured, the control plane is closed unless you set the local-demo
 flag `YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1`; it then stays open and the record
 says `unauthenticated-demo`. The flag never opens it while an operator credential
 is configured, and an agent's ingest credential is refused either way.
+
+**Only an operator can read what Yukti knows about the agents.** Envelopes, flows,
+held actions, session figures and the live stream (`GET /v1/envelopes`, `/api/...`,
+`/ws/stream`) take the same operator credential. Once any credential is configured, the
+dashboard asks for an operator token when it opens; it keeps the token in the tab's memory
+only. An open stream is checked again every 30 seconds, so a revoked token loses it. With no
+credential configured at all, a local demo, these answer callers on the same computer
+only, and `YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1` opens them to any caller. A proxy on the
+same machine makes every caller look local, so configure credentials before adding one.
+The page itself, `/api/meta` (version and mode names) and `/readyz` (health) stay open.
 
 From then on, every span that agent's credential sends is judged against its envelope. The
 same span that passed ungoverned (`ALLOW`, nothing to judge against) now
@@ -505,7 +515,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **1063 tests (1060 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **1089 tests (1086 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.
@@ -514,14 +524,18 @@ run the suite, replay a committed ledger, and check one decision by hand.
 - **All five governance domains** exercised end to end through the same engine,
   each producing a real decision spread (not a wall of CRITICAL) and a written
   evidence chain.
-- **Independent differential validation (pre-registration public).** The engine's
+- **Differential check against AI-written oracles (published).** The engine's
   decisions are checked against a frozen, independently authored intended-policy
   specification via N-version differential (several code-blind oracles plus the engine
   over one sealed corpus). The pre-registration layer (the spec, the blind oracle
   commission, the build contract, and the frozen hashes) is public at
-  [yukti-validation](https://github.com/Jiten76/yukti-validation). The oracle results
-  are held until the independent round, and nothing is called "validated" until the
-  sealed run; see that repo's README for the honest status.
+  [yukti-validation](https://github.com/Jiten76/yukti-validation). The results were
+  published on 25 December 2026: engine 0.3.0 and three oracles, each written by an AI
+  model from the spec without the code, agree on 32 of 33 frozen cases. In the other one,
+  data passed between agents, the engine answered ALLOW and all three oracles DENY; it was
+  declared as a known limitation beforehand. Later engine versions have not been through
+  this comparison. Nothing is called "validated" until the sealed run, which has not
+  happened; see that repo's README.
 
 ## Current scope
 
@@ -593,7 +607,9 @@ content-addressed evidence record for every decision.
 > weak or stale evidence; that routes to a person instead, which is effective
 > challenge built into the engine. The disciplines here (a declared appetite,
 > human oversight with deadlines, evidence of review, and challenge of weak
-> signals) are the ones SR 11-7, the NIST AI RMF, and ISO/IEC 42001 ask for.
+> signals) are ones the NIST AI RMF and ISO/IEC 42001 ask for. (US bank model-risk
+> guidance, SR 26-2 of April 2026, replaced SR 11-7 and leaves generative and
+> agentic AI out of its scope, so this project claims nothing under it.)
 > Model change management is one of them: the envelope can pin the weight digest
 > an agent may run (`model_allowlist`), so an unapproved or silently edited model
 > is a GATE, not an unlogged swap: model identity by hash, not by a version string

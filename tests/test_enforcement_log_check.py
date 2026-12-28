@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from tests.test_enforcement_instructions import (
     APPLIED,
+    OPERATOR,
     Clock,
     FakeGateway,
     FakeLog,
@@ -82,7 +83,7 @@ def _instructed(c: TestClient, rid: str) -> str:
 
 
 def _pending(c: TestClient) -> str:
-    return json.dumps(c.get("/api/actions/pending").json())
+    return json.dumps(c.get("/api/actions/pending", headers=OPERATOR).json())
 
 
 @pytest.fixture()
@@ -189,7 +190,7 @@ def test_v2_later_call_forwarded_after_applied_is_bypassed(ledger: Path) -> None
         # the copy says blocked; the gateway's own log says it went out
         _later(c, late, outcome="blocked")
         _step(c)
-        items = c.get("/api/actions/pending").json()["items"]
+        items = c.get("/api/actions/pending", headers=OPERATOR).json()["items"]
         (esc,) = [i for i in items if "enforcement bypassed" in json.dumps(i)]
         assert str(esc.get("priority", "")).lower() in {"high", "priority.high"}, esc
     finally:

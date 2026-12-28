@@ -4,13 +4,21 @@ Exposes the Runtime as a scale-shaped query API plus a live WebSocket
 stream of every :class:`ProcessResult`. Serves the single-file dashboard
 at ``/``.
 
-Threat model, stated plainly: this layer is **demo-grade and
-unauthenticated** - there is no authn/authz or rate limiting on any
-endpoint, including the OTLP ingest, so anyone who can reach the port can
-inject observations into the evidence ledger. Run it bound to localhost
-(the README's default). A network-exposed deployment needs an
-authenticating reverse proxy in front; auth on the serve layer itself is
-roadmap.
+Who may call what (the README's "Only an operator can ..." sections have the details):
+
+- Declaring an envelope, switching the mode and managing credentials take an operator
+  credential, and so does reading what Yukti knows about the agents, on the page, over the
+  API or on the live stream (:func:`_require_reader`).
+- A span is judged as the owner of the ingest credential it arrives with. ``/v1/traces``
+  still accepts a span with no credential: it binds no envelope, and the shipped server
+  sends it to a human. So anyone who can reach the port can add records to the ledger.
+- ``/``, ``/api/meta`` (version and mode names) and ``/readyz`` are open.
+- With no credential configured at all this is a local demo: reads are answered to this
+  computer only.
+
+There is no rate limiting and no TLS here. A deployment on a network needs a proxy in
+front that provides both; a proxy on the same machine makes every caller look local, so
+configure credentials before adding one.
 
 Architecture:
 
@@ -28,9 +36,12 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import bisect
 import functools
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -46,10 +57,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import HttpUrl
+from starlette.requests import HTTPConnection
 from starlette.responses import Response
 from starlette.types import Scope
 
@@ -318,8 +330,8 @@ class WebSocketHub:
         self._clients: set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
-    async def register(self, ws: WebSocket) -> None:
-        await ws.accept()
+    async def register(self, ws: WebSocket, subprotocol: str | None = None) -> None:
+        await ws.accept(subprotocol=subprotocol)
         async with self._lock:
             self._clients.add(ws)
 
@@ -727,10 +739,31 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _bearer(request: Request) -> str:
+def _bearer(request: HTTPConnection) -> str:
     auth = request.headers.get("authorization", "")
     scheme, _, presented = auth.partition(" ")
-    return presented.strip() if scheme.lower() == "bearer" else ""
+    if scheme.lower() == "bearer":
+        return presented.strip()
+    if request.scope["type"] != "websocket":
+        return ""
+    # a browser cannot set a header on a WebSocket, so the page sends its token here
+    for offered in request.scope.get("subprotocols") or ():
+        if offered.startswith(_BEARER_SUBPROTOCOL):
+            raw = offered.removeprefix(_BEARER_SUBPROTOCOL)
+            with suppress(binascii.Error, ValueError):
+                return base64.b64decode(
+                    raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True
+                ).decode()
+    return ""
+
+
+#: the live stream's subprotocol, and the one that carries a token (base64url, unpadded).
+#: The server only ever answers with the first, so a token is never sent back.
+_SUBPROTOCOL = "yukti"
+_BEARER_SUBPROTOCOL = "yukti.bearer."
+
+#: how often an open live stream checks that its credential still holds
+STREAM_RECHECK_SECONDS = 30.0
 
 
 def token_sha256(token: str) -> str:
@@ -798,8 +831,8 @@ def _presumed_principal(request: Request) -> tuple[str | None, str | None]:
 UNAUTHENTICATED_DEMO_OPERATOR = "unauthenticated-demo"
 
 
-def _require_operator(request: Request) -> str:
-    """Authorize a control-plane change (declare an envelope, switch the mode).
+def _require_operator(request: HTTPConnection) -> str:
+    """Authorize a control-plane change (declare an envelope, switch the mode) or read.
 
     The governed boundary is the operator's to declare, never the agent's. An
     agent's ingest credential is refused here even though it is valid on
@@ -831,7 +864,7 @@ def _require_operator(request: Request) -> str:
     ):
         raise HTTPException(
             status_code=403,
-            detail="an ingest credential cannot declare or change governance; "
+            detail="an ingest credential cannot declare, change or read governance; "
             "use an operator credential (YUKTI_OPERATOR_TOKENS)",
         )
     if state.allow_unauthenticated_ingest and not state.operator_principals:
@@ -841,6 +874,33 @@ def _require_operator(request: Request) -> str:
         detail="operator credential required (YUKTI_OPERATOR_TOKENS); for a local "
         "demo with no operator credential, set YUKTI_ALLOW_UNAUTHENTICATED_INGEST=1",
     )
+
+
+def _from_this_computer(conn: HTTPConnection) -> bool:
+    try:
+        address = ipaddress.ip_address(conn.client.host if conn.client else "")
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return bool((mapped or address).is_loopback)
+
+
+async def _require_reader(conn: HTTPConnection) -> None:
+    """Authorize reading what Yukti knows about the agents: their envelopes, flows and
+    evidence, the held actions and the live stream. It shows an agent what it would take
+    to pass, so it is the operator's, under the rules of :func:`_require_operator`. The
+    one exception is a server with no credential configured at all (the local demo): it
+    answers callers on this computer."""
+    state = conn.app.state
+    if (
+        not (state.operator_principals or state.ingest_principals or state.cert_principals)
+        and _from_this_computer(conn)
+    ):
+        return
+    _require_operator(conn)
+
+
+_READER = [Depends(_require_reader)]
 
 
 def _authenticated_principal(request: Request) -> str | None:
@@ -2741,22 +2801,22 @@ def create_app(
             ),
         }
 
-    @app.get("/api/kri")
+    @app.get("/api/kri", dependencies=_READER)
     async def kri(request: Request) -> dict[str, Any]:
         """Key risk indicators the engine measures itself (SC8: session age)."""
         sessions: SessionTracker = request.app.state.sessions
         with received_at(float(request.app.state.clock())):
             return {"sessions": sessions.kri()}
 
-    @app.get("/api/fleet/summary")
+    @app.get("/api/fleet/summary", dependencies=_READER)
     async def fleet_summary(request: Request) -> dict[str, Any]:
         return await build_fleet_summary(_get_runtime(request))
 
-    @app.get("/api/flow-types")
+    @app.get("/api/flow-types", dependencies=_READER)
     async def flow_types(request: Request) -> list[dict[str, Any]]:
         return await build_flow_type_aggregates(_get_runtime(request))
 
-    @app.get("/api/flows")
+    @app.get("/api/flows", dependencies=_READER)
     async def flows(
         request: Request,
         flow_type: str | None = None,
@@ -2772,18 +2832,18 @@ def create_app(
             offset=offset,
         )
 
-    @app.get("/api/flows/{flow_id}")
+    @app.get("/api/flows/{flow_id}", dependencies=_READER)
     async def flow_detail(request: Request, flow_id: str) -> dict[str, Any]:
         detail = await build_flow_detail(_get_runtime(request), flow_id)
         if detail is None:
             raise HTTPException(status_code=404, detail=f"unknown flow {flow_id!r}")
         return detail
 
-    @app.get("/api/actions/pending")
+    @app.get("/api/actions/pending", dependencies=_READER)
     async def pending_actions(request: Request, limit: int = 50, offset: int = 0) -> dict[str, Any]:
         return await page_pending_actions(_get_runtime(request), limit=limit, offset=offset)
 
-    @app.get("/api/actions/{intervention_id}")
+    @app.get("/api/actions/{intervention_id}", dependencies=_READER)
     async def action_detail(request: Request, intervention_id: str) -> dict[str, Any]:
         detail = await build_action_detail(_get_runtime(request), intervention_id)
         if detail is None:
@@ -3292,7 +3352,7 @@ def create_app(
             out["region"] = request.app.state.region_config.region_of(agent)
         return out
 
-    @app.get("/v1/envelopes")
+    @app.get("/v1/envelopes", dependencies=_READER)
     async def list_envelopes(request: Request) -> dict[str, Any]:
         domains = getattr(request.app.state, "region_domains", None) or {"": request.app.state}
         envelopes: dict[str, TaskEnvelope] = {}
@@ -3308,14 +3368,40 @@ def create_app(
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket) -> None:
+        async def may_read() -> bool:
+            try:
+                await _require_reader(websocket)
+            except (HTTPException, StateUnavailable):
+                return False
+            return True
+
+        if not await may_read():
+            await websocket.close(code=1008)  # before accepting: the handshake gets a 403
+            return
         hub = _get_hub(websocket)
-        await hub.register(websocket)
+        offered = websocket.scope.get("subprotocols") or ()
+        await hub.register(websocket, _SUBPROTOCOL if _SUBPROTOCOL in offered else None)
+        receiving = asyncio.ensure_future(websocket.receive_text())
+        checked = time.monotonic()
         try:
             while True:
-                # We don't expect client messages; this keeps the socket alive
-                # and triggers WebSocketDisconnect on close.
-                await websocket.receive_text()
+                # We don't expect client messages; receiving keeps the socket alive
+                # and raises WebSocketDisconnect on close.
+                due = checked + STREAM_RECHECK_SECONDS - time.monotonic()
+                await asyncio.wait({receiving}, timeout=max(due, 0))
+                if receiving.done():
+                    receiving.result()
+                    receiving = asyncio.ensure_future(websocket.receive_text())
+                if time.monotonic() - checked >= STREAM_RECHECK_SECONDS:
+                    checked = time.monotonic()
+                    if not await may_read():
+                        await hub.unregister(websocket)
+                        await websocket.close(code=1008)
+                        return
         except WebSocketDisconnect:
+            pass
+        finally:
+            receiving.cancel()
             await hub.unregister(websocket)
 
     # Static SPA (single-page dashboard).

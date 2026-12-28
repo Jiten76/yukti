@@ -437,7 +437,7 @@ def test_e6_refused_instruction_is_recorded_and_not_retried(ledger: Path) -> Non
         }
         # a refusal is not a missing acknowledgement
         assert _keyed(ledger, "enforcement_unconfirmed") == []
-        pending = json.dumps(c.get("/api/actions/pending").json())
+        pending = json.dumps(c.get("/api/actions/pending", headers=OPERATOR).json())
         assert "refused the instruction" in pending
     finally:
         c.__exit__(None, None, None)
