@@ -29,9 +29,10 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from yukti.core.evidence.base import EvidenceRecord
 from yukti.core.evidence.chain_file import (
@@ -97,9 +98,8 @@ def segment_lines(
     """A sealed segment's lines, from this disk or else from locked storage, after
     checking them against the spine: same bytes, same count, same place in the chain."""
     path = segment_path(Path(ledger), line["n"])
-    if path.exists():
-        body = path.read_bytes()
-    else:
+    body = _on_disk(path, Path(ledger), line)
+    if body is None:
         region = Path(ledger).resolve().parent.name
         storage = storage or LockedStorage.from_env(os.environ.get, region)
         if storage is None:
@@ -122,21 +122,56 @@ def segment_lines(
     return lines
 
 
+def _on_disk(path: Path, ledger: Path, line: dict[str, Any]) -> bytes | None:
+    """A segment on this disk. The spine names it a moment before the file gets its name, and
+    for as long as a server that died in between stays down."""
+    for name in (path, ledger, path):  # again, if it was renamed between the first two
+        with suppress(FileNotFoundError):
+            if name == path:
+                return path.read_bytes()
+            if ledger.stat().st_size == line["bytes"]:
+                body = ledger.read_bytes()
+                if hashlib.sha256(body).hexdigest() == line["sha256"]:
+                    return body
+    return None
+
+
 def ledger_lines(ledger: str | Path) -> Iterator[tuple[str, str]]:
     """Every line of the whole ledger, oldest first, as ``(where, text)``. A ledger that
-    was never cut is simply its one file."""
-    path = Path(ledger)
-    spine = read_spine(path)
-    # the spine line is always written before the file gets this name
-    if segment_path(path, len(spine) + 1).exists():
-        raise SegmentError(f"{segment_path(path, len(spine) + 1).name} is missing from the spine")
-    for line in spine:
-        for i, text in enumerate(segment_lines(path, line), start=1):
-            yield f"{segment_path(path, line['n']).name} line {i}", text
-    if path.exists():
-        with path.open() as fh:
+    was never cut is simply its one file. The server may be writing and cutting it meanwhile:
+    what was on it when the reading began is all there, once and in order."""
+    path, done = Path(ledger), 0
+    while True:
+        spine = read_spine(path)
+        # the spine line is always written before the file gets this name
+        ahead = segment_path(path, len(spine) + 1)
+        if ahead.exists() and len(read_spine(path)) == len(spine):
+            raise SegmentError(f"{ahead.name} is missing from the spine")
+        for line in spine[done:]:
+            for i, text in enumerate(segment_lines(path, line), start=1):
+                yield f"{segment_path(path, line['n']).name} line {i}", text
+        done = len(spine)
+        try:
+            fh = path.open()
+        except FileNotFoundError:
+            fh = None
+        with fh or nullcontext():
+            if len(read_spine(path)) > done:
+                continue  # cut since: what the open file held is in a segment now
+            if fh is None or (spine and _is_segment(fh, spine[-1])):
+                return
             for i, text in enumerate(fh, start=1):
                 yield f"line {i}", text
+            return
+
+
+def _is_segment(fh: TextIO, line: dict[str, Any]) -> bool:
+    """The open file is the last segment, which has not got its name yet."""
+    if os.fstat(fh.fileno()).st_size != line["bytes"]:
+        return False
+    same = bool(hashlib.sha256(fh.buffer.read(line["bytes"])).hexdigest() == line["sha256"])
+    fh.seek(0)
+    return same
 
 
 @dataclass(frozen=True)

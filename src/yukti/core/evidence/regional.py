@@ -48,6 +48,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -113,16 +114,15 @@ def _first_prev(path: Path) -> str | None:
 
     if spine := read_spine(path):
         return str(spine[0]["from"])
-    if not path.exists():
-        return None
-    with path.open() as fh:
+    first: str | None = None
+    with suppress(FileNotFoundError), path.open() as fh:
         for line in fh:
             if line.strip():
-                try:
-                    return str(json.loads(line)["prev_entry"])
-                except (KeyError, ValueError):
-                    return None
-    return None
+                with suppress(KeyError, ValueError):
+                    first = str(json.loads(line)["prev_entry"])
+                break
+    # cut for the first time meanwhile: that file was not where the ledger begins
+    return str(spine[0]["from"]) if (spine := read_spine(path)) else first
 
 
 def parse_principal_regions(raw: str) -> dict[str, str]:

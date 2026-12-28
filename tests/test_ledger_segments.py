@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
 import os
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +15,12 @@ from typing import Any
 import pytest
 
 from yukti.core.evidence.base import EvidenceRecord, EvidenceTier
-from yukti.core.evidence.chain_file import ChainFileEvidenceStore, tip_of, verify_chain_file
+from yukti.core.evidence.chain_file import (
+    ChainFileEvidenceStore,
+    LedgerFlushError,
+    tip_of,
+    verify_chain_file,
+)
 from yukti.core.evidence.locked_storage import LockedStorage, StorageError
 from yukti.core.evidence.segments import (
     SegmentedEvidenceStore,
@@ -190,3 +198,78 @@ def test_settings_that_could_lose_records_are_refused() -> None:
 
 def test_no_credential_is_printed() -> None:
     assert "hush" not in repr(LockedStorage("http://m", "b", "p", "id", "hush"))
+
+
+def test_a_running_ledger_can_be_read_at_any_moment(tmp_path: Path) -> None:
+    """Found 2026-12-28 by the whole-stack attack (reference-stack, prodlab/whole): records
+    were missing from a ledger that was read while the server cut it into segments."""
+    path = tmp_path / "l.jsonl"
+    written, stop = [0], threading.Event()
+
+    def write() -> None:
+        async def run() -> None:
+            store = SegmentedEvidenceStore(path, policy=SegmentPolicy(max_bytes=600, max_seconds=3600), max_index=20)
+            n = 0
+            while not stop.is_set():
+                await store.write(_rec(n))
+                n += 1
+                written[0] = n
+                if n % 3 == 0:
+                    await store.sync()
+            store.close()
+
+        asyncio.run(run())
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        end = time.monotonic() + 4
+        reads = 0
+        while time.monotonic() < end:
+            before = written[0]
+            entries = [json.loads(text) for _, text in ledger_lines(path)]
+            assert len(entries) >= before, "records that were on the ledger are missing"
+            for a, b in itertools.pairwise(entries):
+                assert b["prev_entry"] == a["entry_sha256"], "a gap, or the same records twice"
+            reads += 1
+        assert reads > 20 and written[0] > 100
+    finally:
+        stop.set()
+        writer.join()
+
+
+def test_a_ledger_whose_server_died_while_cutting_can_be_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The spine names the segment, and the file does not have its new name yet."""
+    path = tmp_path / "l.jsonl"
+
+    async def run() -> None:
+        store = SegmentedEvidenceStore(path, policy=SegmentPolicy(max_bytes=600, max_seconds=3600), max_index=20)
+        await store.write(_rec(0))
+        await store.sync()
+        await store.write(_rec(1))
+
+        def die(*a: Any) -> None:
+            raise OSError("killed")
+        monkeypatch.setattr(os, "rename", die)
+        with pytest.raises(LedgerFlushError):
+            store.seal()
+
+    asyncio.run(run())
+    assert len(list(ledger_lines(path))) == 2
+
+
+def test_the_first_cut_does_not_hide_where_the_ledger_begins(
+    cut: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asked just before the first cut, the spine is empty; the open file is a later one."""
+    from yukti.core.evidence import regional, segments
+
+    real, asked = read_spine, []
+
+    def spine(path: Path) -> list[dict[str, Any]]:
+        asked.append(path)
+        return [] if len(asked) == 1 else real(path)
+
+    monkeypatch.setattr(segments, "read_spine", spine)
+    assert regional._first_prev(cut) == real(cut)[0]["from"]
+    assert len(asked) == 2

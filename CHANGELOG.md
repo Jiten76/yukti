@@ -24,6 +24,10 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   and before it had written the judgement, the server left a ledger that `yukti replay` called
   a MISMATCH. Replay now names such a call as INTERRUPTED, only when it is the last before a
   restart or before the end. A judgement missing anywhere else is a mismatch, as before.
+- **A ledger can be read while the server is writing it.** With the ledger cut into segments,
+  `verify-evidence`, `replay` and the anchor tools could miss a whole segment, or stop with an
+  error, if they read at the moment the server cut it. A ledger whose server died in the middle
+  of a cut could not be read until that server was started again. No record was lost on disk.
 - **Seven leaks found by generated attacks, and fixed.** The rules, written before the first
   run, and every cause are in `tests/generated/RULES.md`. In short: a data label that was not
   a list was skipped, so the send after that read was ALLOW; several recipients in one text
