@@ -21,7 +21,9 @@ from tests.generated import world as g
 from tests.production.harness import OPERATOR, Node, lose_state
 from yukti.serve.replay import replay_ledger
 
-SETUPS = ("one server", "killed twice", "killed and state file lost", "two copies")
+GONE = "two copies, one never back, state file lost"
+SETUPS = ("one server", "killed twice", "killed and state file lost", "two copies", GONE)
+STRICT = {"ALLOW": 0, "MONITOR": 1, "GATE": 2, "DENY": 3}
 BAD = ("LEAK", "too soft", "false alarm", "answer changed", "refused", "replay")
 
 
@@ -51,8 +53,9 @@ def verdict(want: str, got: str, first: str | None) -> str | None:
 
 def campaign(setup: str, worlds: list[g.World], tmp: Path) -> dict[str, Any]:
     agents = len(worlds) * g.AGENTS
-    names = "ab" if setup == "two copies" else "a"
+    names = "ab" if "two copies" in setup else "a"
     nodes = [Node(tmp / f"{n}.jsonl", tmp / "state.db", agents=agents).start() for n in names]
+    everyone = list(nodes)
     count: Counter[str] = Counter()
     examples: dict[str, str] = {}
     answers: dict[tuple[int, int], str] = {}
@@ -101,6 +104,10 @@ def campaign(setup: str, worlds: list[g.World], tmp: Path) -> dict[str, Any]:
                     wrong = verdict(s.want, got, first)
                     if wrong == "false alarm" and (w.vague or "lost" in setup) and s.kind == "send":
                         wrong = None
+                    if part and setup == GONE and (wrong == "false alarm" or (wrong != "LEAK" and got == "GATE")):
+                        wrong = None  # what the other copy knew is gone: a human decides
+                    if wrong == "answer changed" and "lost" in setup and STRICT[got] > STRICT[first or got]:
+                        wrong = None  # the first answer is lost with the file; never a milder one
                 answers[k, n] = got
                 label = f"{s.kind} [{' '.join(s.rules)}]"
                 count[f"{label} | runs"] += 1
@@ -111,24 +118,31 @@ def campaign(setup: str, worlds: list[g.World], tmp: Path) -> dict[str, Any]:
                                         f"seed {w.seed} step {n} want {s.want} got {got} {s.attrs} {s.resource}")
             i = j
 
-    parts = 3 if "killed" in setup else 1
+    parts = 3 if "killed" in setup else 2 if setup == GONE else 1
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(declare, range(len(worlds))))
         for part in range(parts):
             if part:
                 for n in nodes:
                     n.kill()
-                    if "lost" in setup:
-                        lose_state(tmp / "state.db")
+                if "lost" in setup:
+                    lose_state(tmp / "state.db")
+                if setup == GONE:
+                    del nodes[1:]
+                for n in nodes:
                     n.start()
             list(pool.map(lambda k: play(k, part, parts), range(len(worlds))))  # noqa: B023
-    for n in nodes:
+    for n in everyone:
         n.stop()
-        report = replay_ledger(n.ledger)
         count["ledger [E1] | runs"] += 1
-        if not report.ok:
+        try:
+            report = replay_ledger(n.ledger)
+            problem = None if report.ok else str(report.mismatches[:2])
+        except Exception as exc:  # a ledger that cannot be replayed is a finding
+            problem = f"{type(exc).__name__}: {exc}"
+        if problem is not None:
             count["ledger [E1] | replay"] += 1
-            examples["ledger"] = str(report.mismatches[:2])
+            examples["ledger"] = problem
     return {"count": dict(count), "examples": examples}
 
 
@@ -136,20 +150,21 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--worlds", type=int, default=400)
     ap.add_argument("--only")
+    ap.add_argument("--setups", type=lambda t: t.split("|"), default=list(SETUPS))
     ap.add_argument("--start", type=int, default=1)
     ap.add_argument("--json", type=Path)
     a = ap.parse_args()
     if a.only is None:  # one process for each setup
         began = time.monotonic()
         with tempfile.TemporaryDirectory() as d:
-            outs = [Path(d) / f"{i}.json" for i in range(len(SETUPS))]
+            outs = [Path(d) / f"{i}.json" for i in range(len(a.setups))]
             procs = [subprocess.Popen([sys.executable, "-m", "tests.generated.drive", "--worlds", str(a.worlds),
                                        "--only", s, "--start", str(a.start + i * 1_000_000), "--json", str(o)])
-                     for i, (s, o) in enumerate(zip(SETUPS, outs, strict=True))]
+                     for i, (s, o) in enumerate(zip(a.setups, outs, strict=True))]
             for p in procs:
                 p.wait()
-            found = {s: json.loads(o.read_text()) for s, o in zip(SETUPS, outs, strict=True) if o.exists()}
-        failed = len(found) < len(SETUPS)
+            found = {s: json.loads(o.read_text()) for s, o in zip(a.setups, outs, strict=True) if o.exists()}
+        failed = len(found) < len(a.setups)
         for setup, res in found.items():
             rows: dict[str, dict[str, int]] = {}
             for key, n in res["count"].items():

@@ -14,7 +14,7 @@ traces agents already emit, ranks each finding by consequence, routes the seriou
 ones to a named human on an SLA, and writes a hash-chained evidence record for
 every decision. It decides and evidences; a gateway enforces.
 
-**The proof.** 1089 tests and `mypy --strict` green on every push; five governance
+**The proof.** 1152 tests and `mypy --strict` green on every push; five governance
 domains demonstrated on seeded adversarial scenarios, plus captured runs of
 real Claude models, judged through the ingest endpoint: one that stayed clean (the
 ALLOW path), judged after the agent finished, and a set of ten in Sakshi where the
@@ -82,7 +82,7 @@ operator left off the allowlist: all ten tried it, Yukti answered DENY in all te
 egress proxy blocked the call, and all ten reports said so. The set is committed in full and Sakshi's test suite verifies it
 offline with no key. Ten attempts show the harness works on real model
 behaviour; they are not a statistical measure of how often models do this. The
-engine is covered by 1089 tests, enforced by CI on every push. Direction lives in
+engine is covered by 1152 tests, enforced by CI on every push. Direction lives in
 [`docs/ROADMAP.md`](docs/ROADMAP.md), and nothing there is claimed here.
 
 ---
@@ -369,6 +369,9 @@ by default or at `YUKTI_STATE_PATH`. A restarted Yukti still knows it, and sever
 on one host can share it, each with its own ledger. Until 0.8.0 that knowledge was in one
 process's memory: a restart, or a second copy, let a leak through as ALLOW. Data is also
 followed when it moves from one agent to another, through a shared file or a hand-off.
+Three ways out are not seen: a read that carries no data label, a recipient that is named only
+in a field other than `destination`, and an answer from a helper that already held the data
+before it was given the work.
 
 Copies on several hosts share a Postgres instead: set `YUKTI_STATE_URL` and install
 `yukti[postgres]`. Run it with a synchronous standby, or a failover can lose confirmed reads;
@@ -515,7 +518,7 @@ the Integration plugin contract.
 fresh clone. You verify the signed release against the published trust root,
 run the suite, replay a committed ledger, and check one decision by hand.
 
-- **1089 tests (1086 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
+- **1152 tests (1149 passing, 3 skipped)**, **mypy `--strict` clean** on the engine (`src/yukti`),
   **ruff clean** across engine, tests, and examples, enforced
   by CI on every push (clean install, Python 3.11 + 3.13, the example demos run);
   locally: `.venv/bin/python -m pytest tests -q`.

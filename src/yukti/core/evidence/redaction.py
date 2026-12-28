@@ -109,10 +109,14 @@ _MARKER = re.compile(rf"<redacted:[0-9a-f]{{{_FP_LEN}}}>")
 _BEARER = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9._~+/-]{10,}={0,2})")
 _BASIC = re.compile(r"(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=._-])")
 _URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@]+)(@)")
+#: Where a URL's authority ends. An ``@`` after one of these belongs to the path, the
+#: query or the fragment, so what stands before it is the host and not a password.
+_AUTHORITY_END = re.compile(r"[?#\\]")
 _URL_QUERY_SECRET = re.compile(
     r"(?i)([?&](?:access_token|token|api[_-]?key|apikey|key|sig|signature|"
     r"password|passwd|secret|client_secret|auth|sessionid|credential)=)"
-    r"([^&#\s]+)"
+    # not past a separator that starts another address: it would hide that recipient
+    r"((?:(?![,;|][a-z][a-z0-9+.-]*://)[^&#\s])+)"
 )
 
 #: (pattern, group) pairs. Only the given capture group's span is replaced; group 0
@@ -304,6 +308,28 @@ def _fingerprint(value: Any, salt: str) -> str:
     return hashlib.sha256(f"{salt}:{canonical}".encode()).hexdigest()[:_FP_LEN]
 
 
+def _hide(secret: str, salt: str) -> str:
+    return f"{REDACTED_PREFIX}{_fingerprint(secret, salt)}>"
+
+
+def _hide_userinfo(text: str, salt: str) -> str:
+    """What replaces ``text`` in ``scheme://text@``. Normally all of it is a credential.
+
+    In ``https://evil.example#@good.example/`` it is not: the host is ``evil.example``.
+    Hiding it would leave ``good.example`` as the only host in sight, for the verdict and
+    for the ledger. So a host before the end of the authority stays, and only what follows
+    is hidden. ``user:pa#ss`` is still hidden on both sides."""
+    end = _AUTHORITY_END.search(text)
+    if end is None:
+        return _hide(text, salt)
+    head, tail = text[: end.start()], text[end.end():]
+    if not re.fullmatch(r"[^:]*(:\d*)?", head) and not _MARKER.fullmatch(head):
+        head = _hide(head, salt)
+    if tail and not _MARKER.fullmatch(tail):
+        tail = _hide(tail, salt)
+    return head + end.group() + tail
+
+
 def _redact_text(
     s: str,
     salt: str,
@@ -328,9 +354,12 @@ def _redact_text(
             if _MARKER.fullmatch(secret):
                 # already a fingerprint: a fixed point, never fingerprinted again
                 continue
+            hidden = (_hide_userinfo if pat is _URL_USERINFO else _hide)(secret, salt)
+            if hidden == secret:
+                continue
             gs, ge = m.span(grp)
             parts.append(s[last:gs])
-            parts.append(f"{REDACTED_PREFIX}{_fingerprint(secret, salt)}>")
+            parts.append(hidden)
             last = ge
             count += 1
         if count:

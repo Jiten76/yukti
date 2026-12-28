@@ -42,6 +42,10 @@ jobs:
         env:
           YUKTI_TEST_POSTGRES_URL: postgresql://postgres:test-only@localhost:5432/yukti
         run: pytest tests/production -q
+      - name: Generated attacks (rules in tests/generated/RULES.md)
+        run: python -m tests.generated.drive --worlds 400
+      - name: Remove each safeguard; the attacks must notice
+        run: python -m tests.generated.remove
       - name: Number gate (README count vs live collect)
         run: python scripts/check-readme-numbers.py
       - name: Demos run headless

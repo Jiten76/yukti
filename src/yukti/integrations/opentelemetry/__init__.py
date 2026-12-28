@@ -62,15 +62,34 @@ def _attr_value(value: Any) -> Any:
     return value
 
 
+#: names the attributes that one span or resource gave more than once, with different values
+REPEATED_ATTR = "repeated_attributes"
+
+
 def attributes_to_dict(attributes: Any) -> dict[str, Any]:
-    """OTLP attribute list ``[{key, value}, ...]`` → flat dict (plain dicts pass through)."""
+    """OTLP attribute list ``[{key, value}, ...]`` → flat dict (plain dicts pass through).
+
+    OTLP says a key is given once. If it is given again with another value, keeping only
+    the last would let a harmless one hide the first, so every value is kept, as one list,
+    and the key is named under ``repeated_attributes``."""
     if isinstance(attributes, dict):
         return dict(attributes)
     out: dict[str, Any] = {}
+    repeated: set[str] = set()
     for item in attributes or []:
         if isinstance(item, dict) and "key" in item:
-            out[str(item["key"])] = _attr_value(item.get("value"))
+            key, value = str(item["key"]), _attr_value(item.get("value"))
+            if key in out and out[key] != value:
+                repeated.add(key)
+                value = [*_as_list(out[key]), *_as_list(value)]
+            out[key] = value
+    if repeated:
+        out[REPEATED_ATTR] = sorted(repeated)
     return out
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value]
 
 
 def span_to_observation(
@@ -90,7 +109,10 @@ def span_to_observation(
     the deployment stamps one, else ``default_flow``.
     """
     resource = dict(resource_attrs or {})
-    attrs = {**resource, **attributes_to_dict(span.get("attributes"))}
+    own = attributes_to_dict(span.get("attributes"))
+    attrs = {**resource, **own}
+    if REPEATED_ATTR in resource and REPEATED_ATTR in own:
+        attrs[REPEATED_ATTR] = sorted({*resource[REPEATED_ATTR], *_as_list(own[REPEATED_ATTR])}, key=str)
     service = str(attrs.get("service.name", "") or "unknown-service")
     start_nano = span.get("startTimeUnixNano") or span.get("endTimeUnixNano") or 0
     # precedence: GenAI semconv > explicit Yukti-native attrs > span fallbacks -

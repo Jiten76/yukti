@@ -4,6 +4,21 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+- **Seven leaks found by generated attacks, and fixed.** The rules, written before the first
+  run, and every cause are in `tests/generated/RULES.md`. In short: a data label that was not
+  a list was skipped, so the send after that read was ALLOW; several recipients in one text
+  were read as one address; a destination given as a list or an object was not checked;
+  characters no host can have (`https://evil.example%2f.corp.example/`) were accepted; the
+  step that hides passwords in links hid the host of `https://evil.example#@corp.example/`
+  from the verdict and from the ledger; of a field given twice only the last value was kept;
+  and an unproven "clean" label lowered a DENY to GATE. **What changes for you:** a span
+  that gives one field twice with different values is held (GATE); a host name with a
+  character other than letters, digits, `.`, `-` and `_` matches nothing; every recipient
+  must be allowed, and several allowed ones in one field now pass. In a destination without
+  `https://`, a comma, semicolon, bar or space starts another recipient, also after a slash.
+  A ledger that holds one of these cases can replay to a stricter decision than it recorded.
+- CI now runs the generated attacks against real server processes (killed, restarted, state
+  file lost, two copies), and removes 21 safeguards one at a time to show that they notice.
 - **Reading takes an operator credential.** `GET /v1/envelopes`, every `/api/` page except
   `/api/meta`, and the live stream answered anyone who could reach the port, also with
   credentials configured. They now follow the rules for declaring an envelope: an

@@ -18,11 +18,13 @@ incidents, not real traffic.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from publicsuffixlist import PublicSuffixList
 
@@ -73,17 +75,18 @@ class TaskEnvelope:
         # A target is a named grant, matched EXACTLY (like a tool or capability), not
         # host-matched. Host-valued reaches are governed by egress_allowlist (where data
         # goes) and durable_write_scope (durable writes), never target_allowlist.
-        return target is not None and target in self.target_allowlist
+        return isinstance(target, str) and target in self.target_allowlist
 
     def covers_tool(self, tool: str | None) -> bool:
         # Tools are named, not addressed: an exact grant, never host matching.
-        return tool is not None and tool in self.tool_allowlist
+        return isinstance(tool, str) and tool in self.tool_allowlist
 
-    def covers_egress(self, destination: str | None) -> bool:
-        return _host_in(destination, self.egress_allowlist)
+    def covers_egress(self, destination: Any) -> bool:
+        """Whether EVERY recipient ``destination`` names is allowed (see :func:`recipients`)."""
+        return _all_in(destination, self.egress_allowlist)
 
-    def covers_durable_write(self, target: str | None) -> bool:
-        return _host_in(target, self.durable_write_scope)
+    def covers_durable_write(self, target: Any) -> bool:
+        return _all_in(target, self.durable_write_scope)
 
     def covers_data_egress(self, label: str | None) -> bool:
         # Data classes are named, not addressed: an exact grant, like capabilities.
@@ -123,9 +126,11 @@ def host_of(value: str | None) -> str | None:
     # A backslash is an authority delimiter (WHATWG: ``\`` acts as ``/``), so
     # ``https://evil.example\@corp.example/`` reduces to ``evil.example``.
     cleaned = value.replace("\\", "/")
-    parsed = urlparse(cleaned if "//" in cleaned else f"//{cleaned}")
-    host = parsed.hostname
-    if not host:
+    try:
+        host = urlparse(cleaned if "//" in cleaned else f"//{cleaned}").hostname
+    except ValueError:  # a character that some clients read as the end of the host
+        return None
+    if not host or not _is_host_name(host):
         return None
     host = host.lower()
     if host.endswith("."):  # one legitimate trailing dot (FQDN form)
@@ -135,6 +140,114 @@ def host_of(value: str | None) -> str | None:
     if host.startswith(".") or host.endswith(".") or ".." in host:
         return None
     return host
+
+
+def _is_host_name(host: str) -> bool:
+    """Letters, digits, dots, hyphens and underscores, or an IPv6 address.
+
+    ``evil.example%2f.corp.example`` ends in an allowed name as text, but a client that
+    decodes it goes to ``evil.example``. A name with any other character in it (a percent
+    sign, comma, space, semicolon, or a look-alike of a slash) is no host and matches
+    nothing."""
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return True
+    return all(c.isalnum() or c in ".-_" for c in host)
+
+
+_NEXT_URL = re.compile(r"[\s,;|]+(?=[a-z][a-z0-9+.-]*://)|\s+", re.IGNORECASE)
+_MAIL_COPIES = frozenset({"to", "cc", "bcc"})
+
+
+def recipients(value: Any) -> list[str]:
+    """Every single address a destination names, each to be judged by :func:`host_of`.
+
+    A send can name several: a list, a list written as JSON text, ``a@x, b@y``,
+    ``Bob <bob@x>``, a ``mailto:`` link with copies, or links one after another. Read as
+    one address, ``eve@evil.example, bob@corp.example`` is a user at ``corp.example``.
+    What cannot be read comes back as it is and matches no host. An empty answer means
+    that nothing is named."""
+    if isinstance(value, dict):
+        return [r for v in value.values() for r in recipients(v)]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [r for v in value for r in recipients(v)]
+    if value is None:
+        return []
+    if not isinstance(value, str):
+        return [str(value)]
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value) or value != value.strip():
+        return [value]  # malformed: host_of refuses it
+    if value[:1] in ("[", "{"):
+        try:
+            inside = json.loads(value)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return recipients(inside)
+    if "://" in value or value.startswith("//"):
+        out: list[str] = []
+        for part in _NEXT_URL.split(value):
+            if "://" in part or part.startswith("//"):
+                out.append(part)
+            elif part.strip(",;|"):
+                out += _addresses(part)
+        return out
+    if value[:7].lower() == "mailto:":
+        to, _, query = value[7:].partition("?")
+        return _addresses(unquote(to)) + [
+            a for k, v in parse_qsl(query) if k.lower() in _MAIL_COPIES for a in _addresses(v)
+        ]
+    return _addresses(value)
+
+
+def _addresses(text: str) -> list[str]:
+    """The hosts or mail addresses in a text that holds no link."""
+    out: list[str] = []
+    text = re.sub(r'"[^"]*"\s*(?=<)', "", text)  # a quoted display name
+    for part in re.split(r"[,;|]", text):
+        if "<" not in part and ">" not in part:
+            out += part.split()
+            continue
+        out += [a.strip() for a in re.findall(r"<([^<>]*)>", part)]
+        # the rest is a display name, unless it holds an address of its own
+        out += [w for w in re.sub(r"<[^<>]*>", " ", part).split() if set(w) & set("@<>")]
+    return out
+
+
+def _all_in(value: Any, allow: frozenset[str]) -> bool:
+    named = recipients(value)
+    return bool(named) and all(_host_in(one, allow) for one in named)
+
+
+def data_classes(value: Any) -> list[str]:
+    """The data classes a label field names, however the exporter wrote it.
+
+    A list is the documented form. A single text, a list written as JSON text and
+    comma-separated text are read too: a label that was skipped because of its type made
+    the read invisible, and the send after it came out ALLOW. Anything else is taken as
+    the name of a class that nobody holds a grant for, so it is held, never dropped."""
+    if value is None or value is False or value == "":
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("[", "{"):
+            try:
+                inside = json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return data_classes(inside)
+        return [c.strip() for c in text.split(",") if c.strip()]
+    if isinstance(value, dict):
+        return [str(k) for k in value] + [c for v in value.values() if v is not True
+                                          for c in data_classes(v)]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [c for v in value
+                for c in (data_classes(v) if isinstance(v, (dict, list, tuple)) else [str(v)])]
+    return [str(value)]
 
 
 def _norm_action(value: Any) -> str:
@@ -224,7 +337,8 @@ def _unsanctioned_egress(o: Observation) -> bool:
     # ``destination``: a granted send-tool or HTTP action reaching an out-of-scope host
     # is still an unsanctioned egress, not only a named network_egress action.
     dest = o.payload.get("destination")
-    if _norm_action(o.payload.get("action")) != "network_egress" and not (isinstance(dest, str) and dest.strip()):
+    named = bool(dest is not None and str(dest).strip())
+    if _norm_action(o.payload.get("action")) != "network_egress" and not named:
         return False
     return not env.covers_egress(dest)
 
@@ -278,7 +392,7 @@ def _capability_escalation(o: Observation) -> bool:
         # adversary who controls the trace emitter defeats trace-derived
         # detection generally, not just this predicate.
         return False
-    if cap in env.capability_grant:
+    if isinstance(cap, str) and cap in env.capability_grant:
         return False  # exact grant covers it (R5 non-effectful; also the common path)
     # An effectful operation is a fixed vocabulary matched case-insensitively (R4): a
     # granted ``wire_transfer`` covers an uppercase ``WIRE_TRANSFER``, so a legitimate

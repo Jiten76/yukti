@@ -93,6 +93,7 @@ from yukti.core.policy.base import Decision
 from yukti.core.runtime.runtime import ProcessResult, Runtime
 from yukti.integrations.opentelemetry import (
     CONTRACT_ATTR,
+    REPEATED_ATTR,
     observations_from_otlp,
     validate_contract_span,
 )
@@ -110,6 +111,7 @@ from yukti.scenarios.agentic_dataflow import (
 )
 from yukti.scenarios.breakout import (
     TaskEnvelope,
+    data_classes,
     egress_hosts,
     envelope_digest,
     envelope_from_dict,
@@ -1329,9 +1331,8 @@ def _follow_data(
         db.pass_on(scope, holder, reader, f"from resource {resource}", at, since)
         # what the gateway saw on it when the answer came back: the writer's span may
         # still be on its way here
-        seen = obs.payload.get("resource_labels")
-        if isinstance(seen, list) and seen:
-            db.add_reads(scope, [(reader, str(c), at, f"from resource {resource}")
+        if seen := data_classes(obs.payload.get("resource_labels")):
+            db.add_reads(scope, [(reader, c, at, f"from resource {resource}")
                                  for c in seen], own=False)
     if resource and access != "read":
         db.pass_on(scope, reader, resource_holder(resource), f"from agent {reader}", at, since)
@@ -2233,6 +2234,12 @@ async def decide_span(
             floor = Decision.GATE
             contract_note = f"telemetry_contract_violation: {violation}"
             floor_rationale = f"{floor_rationale}; {contract_note}" if floor_rationale else contract_note
+    if repeated := obs.payload.get(REPEATED_ATTR):
+        # which value the agent's tool used is not known. All of them are judged, and a
+        # human decides even when each is allowed.
+        floor = Decision.GATE
+        note = f"repeated_attributes: {repeated} given more than once with different values"
+        floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
     if env is not None and dataflow and facts is not None:
         loose = {c: how for c, (_, how) in facts["inherited"].items()
                  if c not in facts["reads"] and not env.covers_data_egress(c)}

@@ -59,6 +59,12 @@ gateway instead of once.
 - **One host**, for the state file. For several see [0004](0004-several-hosts.md).
 - **A second gateway pool learns of a read when it next copies the policy**, about a second
   later. A leak there before that is detected, not stopped.
+- **What a helper already held is not followed.** If B read sensitive data before A gave it
+  work, and B's answer carries it, A's send is ALLOW. This keeps A from being held for
+  unrelated work of B, and it is a real way out for data. The generated attacks measure it.
+- **A recipient is read only from `destination`** (or `target`, for a write to a repository or
+  package index). One that appears only in `url.full`, `server.address` or the tool's
+  arguments is not seen. Whoever produces the spans must copy it.
 - **Only declared data is followed.** A tool whose table entry has no data label, or that
   writes to a place no `resource` names, is invisible to this.
 - **Agents a relay may vouch for are listed at start.** Adding one needs a restart.

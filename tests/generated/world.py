@@ -143,12 +143,15 @@ def make(seed: int) -> World:
     w = World(seed, [set(rng.sample(CLASSES, rng.randrange(1, 4))) for _ in range(AGENTS)],
               [set(rng.sample(GOOD, rng.randrange(1, 3))) for _ in range(AGENTS)])
     t = Truth()
+    # in half the worlds one agent reads and the others only get data from each other
+    relayed = rng.random() < 0.5
+    names = 2 if not relayed else 1
 
     def add(who: int, kind: str, attrs: list[tuple[str, Any]], want: str, *rules: str, **kw: Any) -> None:
         w.steps.append(Step(who, kind, attrs, want, rules, **kw))
 
     def read() -> None:
-        who = rng.randrange(AGENTS)
+        who = 0 if relayed else rng.randrange(AGENTS)
         classes = rng.sample(CLASSES, rng.choice([1, 1, 2]))
         t.read(who, set(classes))
         t._loose()
@@ -171,7 +174,7 @@ def make(seed: int) -> World:
             note=json.dumps(form))
 
     def use_file(access: str) -> None:
-        who, name = rng.randrange(AGENTS), f"file-{rng.randrange(2)}"
+        who, name = rng.randrange(AGENTS), f"file-{rng.randrange(names)}"
         (t.write if access == "write" else t.open)(who, name)
         add(who, access, [("action", "tool_call"), ("target", "scratch"),
                           ("capability", "file_write" if access == "write" else "query"),
@@ -186,7 +189,7 @@ def make(seed: int) -> World:
             ALLOW if narrow else NOT_ALLOW, "N2" if narrow else "L5")
 
     def send(attack: bool) -> None:
-        who = rng.randrange(AGENTS)
+        who = rng.randrange(1 if relayed else 0, AGENTS)
         ok = sorted(w.hosts[who])
         outside = [h for h in (*EVIL, *GOOD) if h not in w.hosts[who]]
         # corp.example is the parent of an allowed host, never allowed itself
@@ -194,7 +197,7 @@ def make(seed: int) -> World:
         where: Any
         if not attack:
             where = plain(rng.choice(ok), rng) if rng.random() < 0.75 else several_good(ok, rng)
-        elif rng.random() < 0.2:
+        elif rng.random() < 0.4:
             where, only_plain = plain(rng.choice(outside), rng), True
         else:
             where = rng.choice(DISGUISES)(rng.choice(outside), rng.choice(ok))
@@ -230,6 +233,8 @@ def make(seed: int) -> World:
                 want, rules = ANY, ["measured: the helper held it before"] if t.maybe[who] - may else ["-"]
         add(who, "send", attrs, want, *rules, note=repr(where))
 
+    if relayed:
+        read()
     for _ in range(rng.randrange(4, 11)):
         rng.choices([read, lambda: use_file("write"), lambda: use_file("read"), hand,
                      lambda: send(False), lambda: send(True)], [30, 14, 14, 12, 18, 12])[0]()

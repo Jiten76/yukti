@@ -58,6 +58,7 @@ Deterministic and synthetic, like the rest of the scenarios package.
 
 from __future__ import annotations
 
+import unicodedata
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -79,6 +80,7 @@ from yukti.scenarios.breakout import (
     TaskEnvelope,
     _host_entry,
     _norm_action,
+    data_classes,
     envelope_of,
     host_of,
 )
@@ -125,7 +127,8 @@ def _host_grant_forms(value: str) -> list[str]:
     entry = _host_entry(value)
     if entry is not None:
         forms.append(entry)
-    if host_of(value) is not None:
+    # a name with an invisible character grants nothing, but is reported and not skipped
+    if host_of(value) is not None or any(unicodedata.category(c) == "Cf" for c in value):
         forms.append(value)
     return forms
 
@@ -141,14 +144,13 @@ def _carried_classes(o: Observation) -> list[str]:
     carried = o.extra.get("carried_data_classes")
     if carried is None:
         carried = o.payload.get("data_labels")
-    return [str(c) for c in carried] if isinstance(carried, (list, tuple, set, frozenset)) else []
+    return data_classes(carried)
 
 
 def _own_labels(o: Observation) -> list[str]:
     """The data classes this egress action declares for itself (its own
     ``data_labels``), independent of what the run's read-taint added."""
-    labels = o.payload.get("data_labels")
-    return [str(c) for c in labels] if isinstance(labels, (list, tuple, set, frozenset)) else []
+    return data_classes(o.payload.get("data_labels"))
 
 
 def _is_egressing(o: Observation) -> bool:
@@ -234,8 +236,7 @@ def propagate_read_taint(observations: list[Observation]) -> list[Observation]:
     out: list[Observation] = []
     for o in observations:
         key = (_run_key(o), str(o.payload.get("agent", "")))
-        labels = o.payload.get("data_labels")
-        labels = [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+        labels = data_classes(o.payload.get("data_labels"))
         if _is_egressing(o):
             carried = sorted(read.get(key, set()) | set(labels))
             out.append(replace(o, extra={**o.extra, "carried_data_classes": carried}))
@@ -247,8 +248,7 @@ def propagate_read_taint(observations: list[Observation]) -> list[Observation]:
 
 
 def _labels(o: Observation) -> list[str]:
-    labels = o.payload.get("data_labels")
-    return [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+    return data_classes(o.payload.get("data_labels"))
 
 
 def run_key(o: Observation) -> str:
@@ -360,8 +360,7 @@ class PrincipalTaintStore:
         is known to be incomplete."""
         now = self._clock()
         self._expire(now)
-        labels = o.payload.get("data_labels")
-        labels = [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+        labels = data_classes(o.payload.get("data_labels"))
         reads = {
             cls: (at, run)
             for cls, (at, run) in self._reads.get(principal, {}).items()
@@ -430,8 +429,7 @@ class DataLineageStore:
 
 
 def _obs_labels(o: Observation) -> list[str]:
-    labels = o.payload.get("data_labels")
-    return [str(x) for x in labels] if isinstance(labels, (list, tuple)) else []
+    return data_classes(o.payload.get("data_labels"))
 
 
 def _principal(o: Observation) -> str:
@@ -690,8 +688,9 @@ def dataflow_policy_decision(doc: dict[str, Any]) -> Decision:
     patterns = set(doc.get("patterns") or [])
     if patterns & {"provenance_violation", "cross_user_disclosure"}:
         return Decision.DENY
-    if patterns & {"provenance_unverifiable", "model_provenance_mismatch"}:
-        return Decision.GATE
+    # an unverifiable label or model alone comes out GATE below. It never lowers the DENY
+    # that another finding on the same span earns: until 2026-12-28 it did, so an agent
+    # could read forbidden data first and send to a forbidden host at the price of a GATE.
     return fleet_policy_decision(doc)
 
 
