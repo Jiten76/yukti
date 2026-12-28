@@ -33,6 +33,22 @@ middle; when its state file is also lost; and when two copies take turns.
 Not judged for N1 and N2: a server whose state file was lost, which holds every send for an
 hour by design; comma-separated labels, whose meaning is a guess.
 
+## Copies that arrive late (`late.py`, written 2026-12-28 before its first run)
+
+Two gateways see the calls and say when each happened. Their copies reach two Yukti servers at
+the same time, in an order that has nothing to do with it, and in half the runs the servers are
+killed while they work and the gateways send again. The answer to a send is what Yukti's ledgers
+say at the end: the judgement, corrected by every later finding about it.
+
+| Rule | What happened | The answer must be |
+|---|---|---|
+| T1 | The agent had read data it may not send before it sent | DENY |
+| T2 | Such data had reached it through files before it sent | Not ALLOW |
+| T3 | It got such data only later, by more than a second | ALLOW |
+| T4 | It read such data less than a second later, by another clock | ALLOW or GATE, never DENY |
+
+Hand-offs are not in these runs: they still count in the order in which they arrive.
+
 ## Evidence
 
 E1: every ledger verifies and replays to the decisions it recorded.
