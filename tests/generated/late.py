@@ -12,6 +12,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,8 @@ from tests.production.harness import Node
 from yukti.serve.replay import replay_ledger
 
 SKEW = 1.0
+#: what is wrong with each gateway's clock, in seconds
+CLOCKS = (0.0, 0.8)
 HOST = "reports.corp.example"
 
 
@@ -32,6 +35,7 @@ class Event:
     kind: str  # read, put, take or send
     at: float
     what: str = ""
+    gateway: int = 0
 
 
 @dataclass
@@ -43,13 +47,30 @@ class World:
 
 def make(k: int, seed: int) -> World:
     rng = random.Random(seed)
-    w = World(k, [set(rng.sample(CLASSES, rng.randrange(1, 4))) for _ in range(AGENTS)])
+    w = World(k, [set(rng.sample(CLASSES, rng.choice([1, 1, 1, 3]))) for _ in range(AGENTS)])
+    # few agents and one file: long chains. In half the worlds only the first agent reads
+    active, readers = rng.randrange(2, AGENTS + 1), 1 if rng.random() < 0.5 else AGENTS
+    steps: list[tuple[int, str, str]] = []
+    if rng.random() < 0.7:  # a chain through files, sometimes with two steps the wrong way round
+        chain = rng.sample(range(AGENTS), rng.randrange(2, AGENTS + 1))
+        steps.append((chain[0], "read", rng.choice(CLASSES)))
+        for i, (a, b) in enumerate(pairwise(chain)):
+            steps += [(a, "put", f"w{k}/f{i}"), (b, "take", f"w{k}/f{i}")]
+            if rng.random() < 0.4:
+                steps.append((b, "send", ""))
+        steps.append((chain[-1], "send", ""))
+        if rng.random() < 0.4:
+            i = rng.randrange(len(steps) - 1)
+            steps[i], steps[i + 1] = steps[i + 1], steps[i]
+    for _ in range(rng.randrange(3, 10)):
+        who = rng.randrange(min(active, readers) if (kind := rng.choices(
+            ["read", "put", "take", "send"], [15, 25, 30, 30])[0]) == "read" else active)
+        what = rng.choice(CLASSES) if kind == "read" else f"w{k}/f{rng.randrange(3)}" if kind != "send" else ""
+        steps.insert(rng.randrange(len(steps) + 1), (who, kind, what))
     at = 0.0
-    for n in range(rng.randrange(6, 14)):
-        at += rng.choice([0.3, 0.7, 2.0, 5.0])
-        kind = rng.choices(["read", "put", "take", "send"], [25, 20, 25, 30])[0]
-        what = rng.choice(CLASSES) if kind == "read" else f"w{k}/f{rng.randrange(2)}" if kind != "send" else ""
-        w.events.append(Event(f"w{k}e{n}", rng.randrange(AGENTS), kind, at, what))
+    for n, (who, kind, what) in enumerate(steps):
+        at += rng.choice([0.3, 0.6, 0.9, 2.0, 5.0])
+        w.events.append(Event(f"w{k}e{n}", who, kind, at, what, rng.randrange(2)))
     return w
 
 
@@ -80,18 +101,20 @@ def reach(w: World, slack: float) -> dict[str, tuple[set[str], set[str]]]:
 
 def wants(w: World) -> dict[str, tuple[str, set[str]]]:
     """The rule for each send, and the answers it allows."""
-    sure, loose = reach(w, 0.0), reach(w, SKEW)
+    # surely before, by any clock; before; perhaps before; and the same with one clock only
+    plain, sure, loose = reach(w, -SKEW), reach(w, 0.0), reach(w, 2 * SKEW)
+    one = len({e.gateway for e in w.events}) == 1
     out = {}
     for e in w.events:
         if e.kind != "send":
             continue
         may = w.data[e.who]
         if sure[e.id][0] - may:
-            out[e.id] = ("T1", {"deny"})
+            out[e.id] = ("T1", {"deny"} if one or plain[e.id][0] - may else {"deny", "gate"})
         elif sure[e.id][1] - may:
             out[e.id] = ("T2", {"deny", "gate"})
         elif loose[e.id][1] - may:
-            out[e.id] = ("T4", {"allow", "gate"})
+            out[e.id] = ("T4", {"allow", "gate"} if one else {"allow", "gate", "deny"})
         else:
             out[e.id] = ("T3", {"allow"})
     return out
@@ -108,7 +131,7 @@ def span(w: World, e: Event, zero: float) -> dict[str, Any]:
         attrs |= {"data_labels": e.what} if e.kind == "read" else \
             {"resource": e.what, "access": "write" if e.kind == "put" else "read"}
     return {"traceId": e.id, "spanId": e.id, "name": "gen_ai.execute_tool",
-            "startTimeUnixNano": str(int((zero + e.at) * 1e9)),
+            "startTimeUnixNano": str(int((zero + e.at + CLOCKS[e.gateway]) * 1e9)),
             "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attrs.items()]}
 
 
@@ -125,10 +148,10 @@ def campaign(worlds: list[World], tmp: Path, seed: int, kills: bool) -> dict[str
     queues: list[list[dict[str, Any]]] = [[], []]
     # worlds close together, so that both servers work on the same agents at the same time
     for start in range(0, len(worlds), 6):
-        part = [span(w, e, zero) for w in worlds[start : start + 6] for e in w.events]
+        part = [(e.gateway, span(w, e, zero)) for w in worlds[start : start + 6] for e in w.events]
         rng.shuffle(part)
-        for s in part:
-            queues[rng.randrange(2)].append(s)
+        for g, s in part:
+            queues[g].append(s)
     busy = threading.Event()
     failed: list[str] = []
 
@@ -181,8 +204,8 @@ def campaign(worlds: list[World], tmp: Path, seed: int, kills: bool) -> dict[str
             count["ledger [E1] | replay"] += 1
             examples["ledger"] = str(report.mismatches[:2])
         for line in n.ledger.read_text().splitlines():
-            rec = json.loads(line)
-            p = rec["payload"]
+            rec = json.loads(line).get("record", {})
+            p = rec.get("payload", {})
             if p.get("late_finding"):
                 count["found late"] += 1
             if "decision" in p and ("policy_context" in p):
@@ -203,7 +226,9 @@ def campaign(worlds: list[World], tmp: Path, seed: int, kills: bool) -> dict[str
 
 
 def wrong(out: dict[str, Any]) -> dict[str, int]:
-    return {k: n for k, n in out["count"].items() if " | " in k and not k.endswith("| runs")}
+    """What failed. A rule that was never tried counts too: it proves nothing."""
+    idle = {f"{t} | never tried": 1 for t in ("T1", "T2", "T3", "T4") if not out["count"].get(f"{t} | runs")}
+    return idle | {k: n for k, n in out["count"].items() if " | " in k and not k.endswith("| runs")}
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ ACTIVATION_KEY = "governance_activated"
 ENVELOPE_KEY = "envelope_registered"
 INPUT_KEY = "ingest_input"
 SESSION_FINDING_KEY = "session_age_exceeded"
+LATE_FINDING_KEY = "late_finding"
 
 #: The only types a recorded value may be rebuilt as.
 _TYPES: dict[str, type[Any]] = {
@@ -123,6 +124,9 @@ def outcome_of(payload: dict[str, Any], pattern_names: list[str] | None) -> tupl
     if isinstance(payload.get("enforcement_instruction"), dict):
         # the whole instruction as sent, so an edited reason, time or span id is caught
         return ("enforcement_instruction", json.dumps(payload["enforcement_instruction"], sort_keys=True))
+    if payload.get(LATE_FINDING_KEY):
+        return (LATE_FINDING_KEY, payload.get("decision"), payload.get("rationale"),
+                payload.get("agent"), payload.get("happened"))
     if payload.get(SESSION_FINDING_KEY):
         return (SESSION_FINDING_KEY, payload.get("principal"), payload.get("session_started_at"))
     if "decision" in payload and "matched_policies" in payload:

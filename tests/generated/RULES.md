@@ -47,6 +47,12 @@ say at the end: the judgement, corrected by every later finding about it.
 | T3 | It got such data only later, by more than a second | ALLOW |
 | T4 | It read such data less than a second later, by another clock | ALLOW or GATE, never DENY |
 
+The clock of the second gateway is 0.8 seconds fast (added before the second version of these
+runs; in the first both were exact, so the allowance for clocks was never tried). Where two
+gateways are involved, T1 is "not ALLOW" if the two calls were less than a second apart, T3 asks
+for more than two seconds, and between the two T4 accepts any answer: when a gateway's clock says
+that the read came first, Yukti believes it, because a missed leak is worse than a question.
+
 Hand-offs are not in these runs: they still count in the order in which they arrive.
 
 ## Evidence
@@ -93,6 +99,15 @@ honest sends were stopped. Seven causes, all in Yukti and all fixed on this bran
 | An unproven "clean" label lowered a DENY | A send to a forbidden host came out GATE if the agent had read forbidden data and called the send clean |
 
 After the fixes the same runs, and others with new seeds, show no leak and no honest work stopped.
+
+## Late copies: what the first runs showed
+
+Yukti had been changed to go by the time of a call before these runs were written; the fault was
+found by an attack on the whole stack (reference-stack, `prodlab/whole/RULES.md`), because the
+runs above always deliver calls in order. The first version of the late runs passed and was too
+weak: no send in it held data that had come through a file, and both clocks were exact. A rule
+that is never tried now fails the run. The stronger version found one fault: a server killed
+between writing a call and writing its judgement left a ledger that replay called a mismatch.
 
 These runs use invented traffic on one machine. The judge was written by the same AI that wrote
 the fixes, as separate code. It is not a human review, and it is not traffic from a real user.

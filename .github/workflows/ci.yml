@@ -44,6 +44,8 @@ jobs:
         run: pytest tests/production -q
       - name: Generated attacks (rules in tests/generated/RULES.md)
         run: python -m tests.generated.drive --worlds 400
+      - name: Generated attacks, copies of calls that arrive late
+        run: python -m tests.generated.late --worlds 400
       - name: Remove each safeguard; the attacks must notice
         run: python -m tests.generated.remove
       - name: Number gate (README count vs live collect)

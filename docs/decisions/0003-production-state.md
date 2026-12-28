@@ -57,6 +57,13 @@ gateway instead of once.
   an agent that delegated is also held for what its helper reads later on other work.
 - **More than 2,000 agents below one are not followed.** Such an agent is held when it sends.
 - **One host**, for the state file. For several see [0004](0004-several-hosts.md).
+- **The order of calls rests on the gateways' clocks.** A gateway whose clock is wrong by more
+  than `YUKTI_CLOCK_SKEW_SECONDS` can hide a leak or accuse an honest send. If its clock says
+  that a read came first, that is believed, however close the two are.
+- **A late copy is put in order only if it is not older than the read window, and a hand-off
+  never is**: hand-offs count from when Yukti hears of them, for sends judged after that.
+- **After the state is lost, earlier sends are not looked at again** except those in the
+  server's own ledger.
 - **A second gateway pool learns of a read when it next copies the policy**, about a second
   later. A leak there before that is detected, not stopped.
 - **What a helper already held is not followed.** If B read sensitive data before A gave it

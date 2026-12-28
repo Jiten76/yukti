@@ -31,7 +31,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -49,6 +49,18 @@ CREATE TABLE IF NOT EXISTS reads (
   scope TEXT, principal TEXT, cls TEXT, own INTEGER, at REAL NOT NULL, run TEXT NOT NULL,
   PRIMARY KEY (scope, principal, cls, own)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS reads_at ON reads (at);
+-- when a holder first had a class: a gateway's time, or 0 when only an agent says so
+CREATE TABLE IF NOT EXISTS firsts (
+  scope TEXT, principal TEXT, cls TEXT, own INTEGER, first REAL NOT NULL, at REAL NOT NULL,
+  PRIMARY KEY (scope, principal, cls, own)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS firsts_at ON firsts (at);
+-- calls gateways saw, by when they happened (order.py)
+CREATE TABLE IF NOT EXISTS moves (
+  scope TEXT, span TEXT, who TEXT NOT NULL, kind TEXT, place TEXT NOT NULL, at REAL NOT NULL,
+  answered TEXT NOT NULL, PRIMARY KEY (scope, span, kind)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS moves_who ON moves (scope, who, at);
+CREATE INDEX IF NOT EXISTS moves_place ON moves (scope, place, at);
+CREATE INDEX IF NOT EXISTS moves_at ON moves (at);
 CREATE TABLE IF NOT EXISTS handoffs (
   scope TEXT, parent TEXT, child TEXT, at REAL NOT NULL, last REAL NOT NULL,
   PRIMARY KEY (scope, parent, child)) WITHOUT ROWID;
@@ -190,6 +202,8 @@ class _Held:
         self.below: dict[str, dict[str, float]] = {}
         #: added and not yet committed
         self.new_reads: dict[tuple[str, str, int], tuple[float, str]] = {}
+        #: when each was first held, if a gateway says so
+        self.new_firsts: dict[tuple[str, str, int], float] = {}
         self.new_hand_offs: dict[tuple[str, str], tuple[float, float]] = {}
         #: what was added, in order, and who passed on what it holds
         self.log: list[tuple[str, tuple[Any, ...]]] = []
@@ -302,8 +316,10 @@ class _Held:
         if parent in self.below:
             self.below[parent][child] = min(at, self.below[parent].get(child, at))
 
-    def add_read(self, who: str, cls: str, own: int, at: float, run: str) -> None:
+    def add_read(self, who: str, cls: str, own: int, at: float, run: str,
+                 first: float = 0.0) -> None:
         who, cls, run = (self.db.stored(v) for v in (who, cls, run))
+        self.new_firsts[who, cls, own] = min(first, self.new_firsts.get((who, cls, own), first))
         before = self.new_reads.get((who, cls, own))
         if before is None or at >= before[0]:
             self.new_reads[who, cls, own] = (at, run)
@@ -555,10 +571,12 @@ class SharedState:
                 held = held.again(ask)
             self._write(
                 scope, [(*key, *got) for key, got in held.new_reads.items()],
-                [(*pair, *times) for pair, times in held.new_hand_offs.items()], db)
+                [(*pair, *times) for pair, times in held.new_hand_offs.items()], db, held.new_firsts)
 
     def _write(self, scope: str, reads: list[tuple[str, str, int, float, str]],
-               hand_offs: list[tuple[str, str, float, float]], inside: Tx | None = None) -> None:
+               hand_offs: list[tuple[str, str, float, float]], inside: Tx | None = None,
+               firsts: Mapping[tuple[str, str, int], float] | None = None) -> None:
+        """``firsts``: when a gateway says a read happened. Without it, it always was there."""
         # one order everywhere, so two copies never wait for each other
         with self.transaction() if inside is None else nullcontext(inside) as db:
             if reads:
@@ -566,6 +584,14 @@ class SharedState:
                     "INSERT INTO reads VALUES (?,?,?,?,?,?) ON CONFLICT (scope, principal, cls, own) "
                     "DO UPDATE SET run=excluded.run, at=excluded.at WHERE excluded.at >= reads.at",
                     [(scope, *row) for row in sorted(reads)],
+                )
+                db.executemany(
+                    "INSERT INTO firsts VALUES (?,?,?,?,?,?) ON CONFLICT (scope, principal, cls, own) "
+                    "DO UPDATE SET first = CASE WHEN excluded.first < firsts.first THEN excluded.first "
+                    "ELSE firsts.first END, at = CASE WHEN excluded.at > firsts.at THEN excluded.at "
+                    "ELSE firsts.at END",
+                    [(scope, who, cls, own, (firsts or {}).get((who, cls, own), 0.0), at)
+                     for who, cls, own, at, _ in sorted(reads)],
                 )
             if hand_offs:
                 # the FIRST hand-off stands: everything the child reads after it counts
@@ -619,6 +645,9 @@ class SharedState:
             # what is on a shared resource stays there: a file does not forget
             db.execute("DELETE FROM reads WHERE at < ? AND NOT (principal >= ? AND principal < ?)",
                        (now - window - 60, _RESOURCE, " "))
+            db.execute("DELETE FROM firsts WHERE at < ? AND NOT (principal >= ? AND principal < ?)",
+                       (now - window - 60, _RESOURCE, " "))
+            db.execute("DELETE FROM moves WHERE at < ?", (now - window - 60,))
             db.execute("DELETE FROM spans WHERE at < ?", (now - span_ttl - 60,))
             db.execute("DELETE FROM handoffs WHERE last < ?",
                        (now - _HANDOFF_WINDOWS * window - 60,))
@@ -688,13 +717,23 @@ class SharedState:
         else:
             self._write(scope, [], [(parent, child, at, at)])
 
-    def all_reads(self, scope: str, *, own: bool, since: float
-                  ) -> list[tuple[str, str, float, str]]:
-        """Every row that can still count, as :meth:`add_reads` takes them."""
-        return [(p, c, at, run) for p, c, at, run in self.query(
-            "SELECT principal, cls, at, run FROM reads WHERE scope=? AND own=? AND "
-            "(at>=? OR (principal >= ? AND principal < ?))",
-            (scope, int(own), since, _RESOURCE, " "))]
+    def copy_reads(self, scope: str, to: SharedState, since: float) -> None:
+        """Give another database every read and every move that can still count."""
+        kept = "(at>=? OR (principal >= ? AND principal < ?))"
+        args = (scope, since, _RESOURCE, " ")
+        first = {(p, c, own): at for p, c, own, at in self.query(
+            f"SELECT principal, cls, own, first FROM firsts WHERE scope=? AND {kept}", args)}
+        rows = [(to.stored(p), to.stored(c), int(own), to._read_at(at), to.stored(run))
+                for p, c, own, at, run in self.query(
+                    f"SELECT principal, cls, own, at, run FROM reads WHERE scope=? AND {kept}", args)]
+        moves = self.query("SELECT * FROM moves WHERE scope=? AND at>=?", (scope, since))
+        if rows:
+            to._write(scope, rows, [], firsts={
+                (to.stored(p), to.stored(c), int(own)): at for (p, c, own), at in first.items()})
+        if moves:
+            with to.transaction() as db:
+                db.executemany("INSERT INTO moves VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                               [tuple(m) for m in moves])
 
     def all_handoffs(self, scope: str) -> list[tuple[str, str, float, float]]:
         return [(p, c, at, last) for p, c, at, last in self.query(
@@ -711,15 +750,24 @@ class SharedState:
         return bool(now < (rows[0][0] if rows else float("inf")))
 
     def add_reads(
-        self, scope: str, rows: Iterable[tuple[str, str, float, str]], *, own: bool = True
+        self, scope: str, rows: Iterable[tuple[str, str, float, str]], *, own: bool = True,
+        first: float = 0.0,
     ) -> None:
-        """Commit ``(principal, class, at, run)`` rows; a newer time never moves back."""
+        """Commit ``(principal, class, at, run)`` rows; a newer time never moves back.
+        ``first`` is when it happened, if a gateway says so."""
         rows = [(p, c, self._read_at(at), run) for p, c, at, run in rows]
         if (held := self._held(scope)) is not None:
             for p, c, at, run in rows:
-                held.do("add_read", p, c, int(own), at, run)
+                held.do("add_read", p, c, int(own), at, run, first)
         else:
-            self._write(scope, [(p, c, int(own), at, run) for p, c, at, run in rows], [])
+            self._write(scope, [(p, c, int(own), at, run) for p, c, at, run in rows], [],
+                        firsts={(p, c, int(own)): first for p, c, _, _ in rows})
+
+    def add_passed(self, scope: str, rows: Iterable[tuple[str, str, float, str, float]]) -> None:
+        """Commit ``(holder, class, at, how, first)`` for classes that others passed on."""
+        rows = [(self.stored(h), self.stored(c), at, how, first) for h, c, at, how, first in rows]
+        self._write(scope, [(h, c, 0, self._read_at(at), self.stored(how)) for h, c, at, how, _ in rows], [],
+                    firsts={(h, c, 0): first for h, c, _, _, first in rows})
 
     # -- envelopes ---------------------------------------------------------------------
     def put_envelope(
@@ -908,6 +956,8 @@ class SharedDomain:
     db: SharedState
     scope: str
     window: float
+    #: how far apart the clocks of two gateways may be, in seconds
+    skew: float = 1.0
 
 
 # ── the engine's per-span stores, over the shared database ──────────────────────────

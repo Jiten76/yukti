@@ -52,7 +52,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -137,6 +137,7 @@ from yukti.scenarios.risk_engineering import (
     build_risk_governance,
     risk_observations,
 )
+from yukti.serve import order
 from yukti.serve.aggregator import (
     build_action_detail,
     build_fleet_summary,
@@ -173,6 +174,7 @@ from yukti.serve.record import (
     ACTIVATION_KEY,
     ENVELOPE_KEY,
     INPUT_KEY,
+    LATE_FINDING_KEY,
     SESSION_FINDING_KEY,
     UnrecordableValue,
     canonical_json,
@@ -632,6 +634,7 @@ _OPERATOR_TOKENS_ENV = "YUKTI_OPERATOR_TOKENS"
 _TAINT_WINDOW_ENV = "YUKTI_TAINT_WINDOW_SECONDS"
 _SESSION_IDLE_ENV = "YUKTI_SESSION_IDLE_SECONDS"
 _SESSION_MAX_ENV = "YUKTI_SESSION_MAX_SECONDS"
+_CLOCK_SKEW_ENV = "YUKTI_CLOCK_SKEW_SECONDS"
 
 
 async def _json_text(request: Request) -> Any:
@@ -1024,6 +1027,9 @@ class StateLimits:
     #: ``None`` tracks and reports age without the finding)
     session_max: float | None = 28_800.0
     session_principals: int = 4_096
+    #: how far apart two gateways' clocks may be. Two calls closer together than this have
+    #: no known order, and a person decides (env ``YUKTI_CLOCK_SKEW_SECONDS``)
+    clock_skew: float = 1.0
 
 
 def _apply_limits(runtime: Runtime, limits: StateLimits) -> None:
@@ -1217,7 +1223,7 @@ def attach_shared_state(
         # its recent window, which repairs a read the database lost in a power cut
         _rebuild_from_ledger(db, scope, state.mode, chain.scan() if new
                              else iter(list(chain._records.values())), now - limits.taint_window, now)
-    state.shared = SharedDomain(db=db, scope=scope, window=limits.taint_window)
+    state.shared = SharedDomain(db=db, scope=scope, window=limits.taint_window, skew=limits.clock_skew)
     state.seen_spans = SharedSeenSpans(db, scope, limits.seen_span_ttl, receive_clock)
     state.sessions = SharedSessions(
         db, scope, idle=limits.session_idle, max_age=limits.session_max, clock=receive_clock
@@ -1256,6 +1262,11 @@ def _rebuild(
     # None until an activation is seen (a window can start after it): then the records
     # are this mode's, because switching mode opens with a new activation
     live = True
+    moves: list[order.Move] = []
+
+    def settle() -> None:
+        order.settle(scratch, scope, moves, now=now, window=past.window, skew=0.0)
+        moves.clear()
     for rec in records:
         payload = rec.payload
         if rec.tier is EvidenceTier.DECISION_GRADE and ACTIVATION_KEY in payload:
@@ -1277,12 +1288,20 @@ def _rebuild(
             vouched, _ = relay_claim(obs.payload, frozenset(relay) if relay is not None else None)
             who = vouched or doc.get("principal") or str(obs.payload.get("agent", ""))
             reader, at = normalize_principal(who), float(doc["received_at"])
+            # in the order in which things happened, as when they were first judged
+            timed = vouched is not None and obs.timestamp > at - past.window
+            happened = min(obs.timestamp, at)
             if labels:
-                scratch.add_reads(scope, [(reader, c, at, run_key(obs)) for c in labels])
-            _follow_data(past, obs, reader, known, at)
-    for own in (True, False):
-        if rows := scratch.all_reads(scope, own=own, since=since):
-            db.add_reads(scope, rows, own=own)
+                scratch.add_reads(scope, [(reader, c, at, run_key(obs)) for c in labels],
+                                  first=happened if timed else 0.0)
+            if timed:
+                moves += _moves(obs, obs.trace_id, reader, happened,
+                                functools.partial(bool, obs.payload.get("gateway.release_id")))
+                if len(moves) >= SPANS_TOGETHER:
+                    settle()
+            _follow_data(past, obs, reader, known, at, timed)
+    settle()
+    scratch.copy_reads(scope, db, since)
     for parent, child, first, last in scratch.all_handoffs(scope):
         for at in (first, last):
             db._record_hand_off(scope, parent, child, at)
@@ -1308,14 +1327,19 @@ def _gateway_settled(shared: SharedDomain | None, obs: Observation, agent: str) 
     block on top would stop the released call. Only asked about a vouching relay's span."""
     if obs.payload.get("gateway.reason") in ("data_flow_held", "data_flow_unverified"):
         return True
+    return shared is not None and _released(shared, obs, agent)
+
+
+def _released(shared: SharedDomain, obs: Observation, agent: str) -> bool:
+    """A person signed for this one call."""
     rid = obs.payload.get("gateway.release_id")
-    return bool(rid) and shared is not None and shared.db.released_to(
+    return bool(rid) and shared.db.released_to(
         shared.scope, str(rid), agent, str(obs.payload.get("gateway.request_id")))
 
 
 def _follow_data(
     shared: SharedDomain, obs: Observation, reader: str, envelopes: dict[str, TaskEnvelope],
-    at: float,
+    at: float, timed: bool = False,
 ) -> None:
     """Carry data classes along the two ways data moves between agents.
 
@@ -1324,7 +1348,8 @@ def _follow_data(
     classes to the reader. A hand-off: the agent given work receives what the giver
     holds, and what it reads from then on counts for the giver, who gets its answer."""
     db, scope, since = shared.db, shared.scope, at - shared.window
-    resource = str(obs.payload.get("resource") or "").strip()
+    # what a gateway saw is put in the order in which it happened (_moves, order.settle)
+    resource = "" if timed else str(obs.payload.get("resource") or "").strip()
     access = canonical_name(obs.payload.get("access"))
     if resource and access != "write":  # an unstated access is read: more is followed
         holder = resource_holder(resource)
@@ -1339,6 +1364,66 @@ def _follow_data(
     handed, children, _ = delegation_targets(obs.payload, reader, envelopes)
     if handed and children:
         db.hand_off(scope, reader, [normalize_principal(c) for c in children], at, since)
+
+
+def _moves(obs: Observation, span: str, reader: str, happened: float,
+           released: Callable[[], bool]) -> list[order.Move]:
+    """What a call a gateway saw did with data."""
+    if is_egress(obs):
+        if obs.payload.get("gateway.outcome") == "blocked" or released():
+            return []  # it never left, or a person let it
+        return [order.Move(span, reader, "send", happened, instruction_target(obs.payload))]
+    out = [order.Move(span, reader, "read", happened, classes=labels)] if (labels := read_labels(obs)) else []
+    if resource := str(obs.payload.get("resource") or "").strip():
+        access = canonical_name(obs.payload.get("access"))
+        if access != "write":  # an unstated access is both: more is followed
+            out.append(order.Move(span, reader, "take", happened, resource,
+                                  # what the gateway saw on it when the answer came back
+                                  data_classes(obs.payload.get("resource_labels"))))
+        if access != "read":
+            out.append(order.Move(span, reader, "put", happened, resource))
+    return out
+
+
+def _settle(state: Any, spans: list[_Prepared], at: float) -> None:
+    """After the reads of these spans are committed: the order of what gateways saw. A send
+    is judged on what its agent held when it happened, and a call that arrives late finds
+    the sends it changes. Both are facts on the input, so a replay reads the same."""
+    shared: SharedDomain | None = state.shared
+    if shared is None or not (moves := [m for s in spans for m in s.moves]):
+        return
+    skew = shared.skew
+    got = order.settle(shared.db, shared.scope, moves, now=at, window=shared.window, skew=skew)
+    if got.late:
+        found = [f for fs in got.late.values() for f in fs]
+        envs = {a: envelope_from_dict({**doc, "agent": a}) for a, (_, doc, _, _) in
+                shared.db.envelopes(shared.scope, {f["agent"] for f in found}).items()}
+    for span in spans:
+        if span.facts is None or not span.moves:
+            continue
+        for m in span.moves:
+            if m.kind == "send":
+                sorts: dict[str, dict[str, list[Any]]] = {k: {} for k in ("reads", "inherited", "unclear", "later")}
+                for c, h in got.held[m.span]:
+                    if h.first > m.at + skew:
+                        sorts["later"][c] = [h.at, h.how]
+                    elif h.own:
+                        sorts["reads" if h.first <= m.at else "unclear"][c] = [h.at, h.how]
+                    else:
+                        sorts["inherited"][c] = [h.at, h.how]
+                span.facts.update({k: dict(sorted(v.items())) for k, v in sorts.items()
+                                   if v or k in ("reads", "inherited")})
+        late = []
+        for f in got.late.get(span.span_key, []):
+            env = envs.get(f["agent"])
+            loose = {c: v for c, v in f["classes"].items() if env is not None and not env.covers_data_egress(c)}
+            for sure in (True, False):  # one finding for what is proven, one for what is not
+                if which := {c: how for c, (own, before, how) in loose.items() if bool(own and before) is sure}:
+                    late.append({"span": f["span"], "agent": f["agent"], "destination": f["destination"],
+                                 "happened": f["happened"], "decision": "DENY" if sure else "GATE",
+                                 "data_classes": which})
+        if late:
+            span.facts["late"] = late
 
 
 def _look_up(
@@ -1560,6 +1645,46 @@ async def _record_session_finding(
             parent_sha256s=[input_ev],
         )
     )
+
+
+async def _record_late_finding(
+    runtime: Runtime, late: dict[str, Any], ctx: dict[str, Any], input_ev: str
+) -> dict[str, Any]:
+    """A send that was judged before Yukti heard what its agent already held. Its own
+    record stays as it was; this one corrects it, and a person is told."""
+    decision, span = Decision[late["decision"]], str(late["span"])
+    what = ", ".join(f"{c} ({how})" for c, how in late["data_classes"].items())
+    rationale = (
+        f"{LATE_FINDING_KEY}: {span!r} sent to {late['destination']!r} while its agent held {what}"
+        if decision is Decision.DENY else
+        f"{LATE_FINDING_KEY}: {what} had reached the agent of {span!r}, or came in at nearly the "
+        f"same time, when it sent to {late['destination']!r}"
+    ) + "; the copy of the call that brought it in arrived after the send was judged"
+    sha = await runtime.evidence.write(
+        EvidenceRecord(
+            sha256="", trace_id=span, tier=EvidenceTier.DECISION_GRADE,
+            payload={LATE_FINDING_KEY: True, "decision": decision.value, "rationale": rationale,
+                     "agent": late["agent"], "destination": late["destination"],
+                     "happened": late["happened"], "data_classes": late["data_classes"],
+                     "policy_context": ctx},
+            timestamp=float(ctx["received_at"]), parent_sha256s=[input_ev],
+        )
+    )
+    iv, urgent = f"{span}-late-{sha[:12]}", Priority.CRITICAL if decision is Decision.DENY else Priority.HIGH
+    with suppress(ValueError):  # the same finding again: one work item already covers it
+        await runtime.hitl.enqueue(
+            Intervention(
+                intervention_id=iv, flow_id=span, intervention_type=InterventionType.ESCALATION
+                if decision is Decision.DENY else InterventionType.REVIEW, priority=urgent,
+                payload={"decision": decision.value, "rationale": rationale, "evidence_sha256": sha,
+                         "agent": late["agent"]},
+                created_at=float(ctx["received_at"]),
+                sla_deadline=float(ctx["received_at"]) + SLA_SECONDS[urgent],
+                assigned_to="risk-officer-oncall",
+            )
+        )
+    return {"span": span, "decision": decision.name, "data_classes": sorted(late["data_classes"]),
+            "evidence_sha256": sha, "intervention_id": iv}
 
 
 #: OpenTelemetry GenAI operations whose ``gen_ai.agent.name`` and ``gen_ai.agent.id``
@@ -1848,6 +1973,8 @@ class _Prepared:
     recorded: dict[str, Any] | None
     #: a span judged before: its receipt, and nothing more to do
     entry: dict[str, Any] | None = None
+    #: what it did with data, when a gateway says when it happened
+    moves: list[order.Move] = field(default_factory=list)
 
 
 async def judge_span(
@@ -2073,18 +2200,27 @@ async def prepare_span(
         else (normalize_principal(claimed) if dev_unauthenticated and claimed else "")
     )
     reader = normalize_principal(bind_key or claimed)
+    moves: list[order.Move] = []
     if shared is not None and entry is None:
         # Committed before the span is recorded or answered: if that fails the caller
         # gets a 503 and retries, and nothing was judged without it.
         labels = read_labels(obs) if dataflow else []
-        if labels:
-            shared.db.add_reads(shared.scope, [(reader, c, at, run_key(obs)) for c in labels])
         since = at - shared.window
+        # A gateway's time counts. One that is missing, or older than anything that is
+        # kept, says nothing: that call is taken in the order in which it arrives.
+        timed = dataflow and vouched is not None and raw.timestamp > since
+        happened = min(raw.timestamp, at)
+        if labels:
+            shared.db.add_reads(shared.scope, [(reader, c, at, run_key(obs)) for c in labels],
+                                first=happened if timed else 0.0)
         held: dict[str, tuple[float, str]] = {}
         inherited: dict[str, tuple[float, str]] = {}
         incomplete = dataflow and shared.db.in_gap(shared.scope, at)
         if dataflow:
-            _follow_data(shared, obs, reader, envelopes, at)
+            _follow_data(shared, obs, reader, envelopes, at, timed)
+            if timed:
+                moves = _moves(obs, span_key, reader, happened,
+                               functools.partial(_released, shared, obs, reader))
             if is_egress(obs):
                 held = shared.db.reads(shared.scope, reader, since)
                 inherited = shared.db.inherited(shared.scope, reader, since)
@@ -2105,7 +2241,7 @@ async def prepare_span(
         policy_context=policy_context, envelopes=envelopes, span_key=span_key, digest=digest,
         claimed=claimed, acting=acting, relayed_by=relayed_by, refused=refused, vouched=vouched,
         instructs=instructs, bind_key=bind_key, session_key=session_key, reader=reader,
-        floor=floor, floor_rationale=floor_rationale, at=at, recorded=recorded, entry=entry)
+        floor=floor, floor_rationale=floor_rationale, at=at, recorded=recorded, entry=entry, moves=moves)
 
 
 async def decide_span(
@@ -2200,7 +2336,8 @@ async def decide_span(
             if recorded is not None:
                 # the recorded history may hold MORE than this ledger (other copies),
                 # never less: a read on this very ledger must be in it
-                missing = set(taint.held(reader)) - set(facts["reads"])
+                missing = set(taint.held(reader)) - {*facts["reads"], *facts.get("unclear", ()),
+                                                     *facts.get("later", ())}
                 if missing and is_egress(obs):
                     raise UnrecordableValue(
                         f"its recorded read history omits {sorted(missing)}, which "
@@ -2250,6 +2387,13 @@ async def decide_span(
             note = "inherited_data: " + ", ".join(
                 f"{c} ({how})" for c, how in sorted(loose.items())
             ) + " reached this agent and it holds no grant to send it out"
+            floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
+        close = sorted(c for c in facts.get("unclear", ()) if c not in facts["reads"]
+                       and not env.covers_data_egress(c))
+        if close:
+            floor = Decision.GATE
+            note = (f"order_unclear: {', '.join(close)} was read at nearly the same time, by "
+                    "another gateway's clock, so it is not known whether this send came first")
             floor_rationale = f"{floor_rationale}; {note}" if floor_rationale else note
     if env is not None:
         extra = {**obs.extra, "task_envelope": env}
@@ -2352,6 +2496,13 @@ async def decide_span(
             entry.update(conflict)
             entry["evidence_sha256"] = result.evidence_chain[-1]
             entry["intervention_id"] = result.intervention_id
+    if facts is not None and facts.get("late"):
+        entry["late_findings"] = [
+            await _record_late_finding(runtime, f, policy_context, input_ev) for f in facts["late"]]
+        if shared is not None:
+            order.answer(shared.db, shared.scope,
+                         {f["span"]: dict.fromkeys(f["data_classes"], 2 if f["decision"] == "DENY" else 1)
+                          for f in facts["late"]})
     if finding is not None:
         entry["session_age_exceeded"] = await _record_session_finding(
             runtime, finding, obs.trace_id, policy_context, input_ev
@@ -2546,6 +2697,8 @@ def create_app(
             limits = replace(limits, session_idle=float(idle_env))
         if max_env := os.environ.get(_SESSION_MAX_ENV):
             limits = replace(limits, session_max=float(max_env))
+        if skew_env := os.environ.get(_CLOCK_SKEW_ENV):
+            limits = replace(limits, clock_skew=max(0.0, float(skew_env)))
 
     async def close_ledgers(app: FastAPI) -> None:
         for dom in (getattr(app.state, "region_domains", None) or {None: app.state}).values():
@@ -2975,6 +3128,7 @@ def create_app(
                     for domain in touched.values():
                         if domain.shared is not None:
                             domain.shared.db.store(domain.shared.scope)
+                            _settle(domain, [s for d, s in prepared if d is domain], received)
                     for domain, span in prepared:
                         entry, result = await decide_span(
                             domain, span,

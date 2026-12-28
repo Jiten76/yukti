@@ -4,6 +4,24 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+- **Calls count in the order in which they happened, not in the order in which Yukti hears
+  of them.** With two gateways, one can send its copies late (its Yukti was down, or its
+  queue was long). A send that leaked and was heard of before the read it leaked stayed ALLOW
+  for good, and an honest send whose copy came after a later read was called a violation. One
+  attack through the whole reference stack found both. Now the time a registered relay gives
+  a call is used: a read that arrives late is followed forward through shared files, and each
+  earlier send it reaches gets a `late_finding` record, a work item for a person, and an entry
+  under `late_findings` in the receipt of the call that brought it. It is a violation if the
+  agent had read the data itself before it sent, and a question for a person (GATE) if the
+  data came through a file, or if the two calls were less than `YUKTI_CLOCK_SKEW_SECONDS` (1)
+  apart with the send first. Needs the shared state (`YUKTI_STATE_PATH` or
+  `YUKTI_STATE_URL`); two tables are added to it at start. Not covered: hand-offs, calls
+  heard straight from an agent, whose own word on time is not taken, and calls older than the
+  read window (`serve/order.py`, `tests/production/test_order_of_events.py`).
+- **A crash no longer looks like a changed ledger.** Killed after it had written a call down
+  and before it had written the judgement, the server left a ledger that `yukti replay` called
+  a MISMATCH. Replay now names such a call as INTERRUPTED, only when it is the last before a
+  restart or before the end. A judgement missing anywhere else is a mismatch, as before.
 - **Seven leaks found by generated attacks, and fixed.** The rules, written before the first
   run, and every cause are in `tests/generated/RULES.md`. In short: a data label that was not
   a list was skipped, so the send after that read was ALLOW; several recipients in one text
@@ -18,7 +36,7 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   `https://`, a comma, semicolon, bar or space starts another recipient, also after a slash.
   A ledger that holds one of these cases can replay to a stricter decision than it recorded.
 - CI now runs the generated attacks against real server processes (killed, restarted, state
-  file lost, two copies), and removes 21 safeguards one at a time to show that they notice.
+  file lost, two copies, copies of calls that arrive late), and removes 27 safeguards one at a time to show that they notice.
 - **Reading takes an operator credential.** `GET /v1/envelopes`, every `/api/` page except
   `/api/meta`, and the live stream answered anyone who could reach the port, also with
   credentials configured. They now follow the rules for declaring an envelope: an

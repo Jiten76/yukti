@@ -615,6 +615,9 @@ class PostgresState(SharedState):
             for table, where, args in (
                 ("reads", "at < ? AND NOT (principal >= ? AND principal < ?)",
                  (now - window - 60, _RESOURCE, " ")),
+                ("firsts", "at < ? AND NOT (principal >= ? AND principal < ?)",
+                 (now - window - 60, _RESOURCE, " ")),
+                ("moves", "at < ?", (now - window - 60,)),
                 ("spans", "at < ?", (now - span_ttl - 60,)),
                 ("handoffs", "last < ?", (now - _HANDOFF_WINDOWS * window - 60,)),
                 ("releases", "expires < ?", (now - 60,)),

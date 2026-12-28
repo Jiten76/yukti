@@ -93,6 +93,8 @@ class ReplayReport:
     activations: int = 0
     envelopes: int = 0
     mismatches: list[Mismatch] = field(default_factory=list)
+    #: spans the server was judging when it was stopped, whose outcome is not all written
+    interrupted: list[str] = field(default_factory=list)
     #: evidence addresses and span ids of every recorded outcome
     known_decisions: set[str] = field(default_factory=set)
 
@@ -329,10 +331,13 @@ class _Replayer:
 
     def run(self, path: Path) -> ReplayReport:
         self.recorded_input_sha: dict[str, str] = {}
+        # the input the server was at when it stopped: the last before a start, or before the end
+        cut: set[tuple[str, str]] = set()
         for rec in _records(path):
             payload = rec["payload"]
             tier = rec.get("tier")
             if tier == EvidenceTier.DECISION_GRADE.value and ACTIVATION_KEY in payload:
+                cut.update(self.order[-1:])
                 self.activate(rec)
             elif tier == EvidenceTier.DECISION_GRADE.value and ENVELOPE_KEY in payload:
                 self.register(rec)
@@ -353,13 +358,18 @@ class _Replayer:
                 "recording (yukti < 0.3.0) or holds no engine decisions, so there is "
                 "nothing a replay could reproduce"
             )
+        cut.update(self.order[-1:])
         for ref, trace_id in self.order:
             if ref in self.recorded.evidence:
                 self.report.known_decisions.update(self.recorded.evidence[ref])
                 self.report.known_decisions.add(trace_id)
             want = self.recorded.by_input.get(ref, [])
             got = self.replayed.by_input.get(ref, [])
-            if want != got:
+            if want != got and (ref, trace_id) in cut and want == got[: len(want)]:
+                # killed between writing the input and its outcome. The sender got no answer
+                # and sends it again; what is written is right as far as it goes
+                self.report.interrupted.append(trace_id)
+            elif want != got:
                 self.report.mismatches.append(
                     Mismatch(ref, trace_id, self.recorded.evidence.get(ref, []), want, got)
                 )
@@ -395,6 +405,8 @@ def replay_main(path: str, decision: str | None = None) -> int:
     if mismatches:
         print(f"{len(mismatches)} of {report.inputs} replayed inputs differ")
         return EXIT_MISMATCH
+    for trace_id in report.interrupted:
+        print(f"INTERRUPTED {trace_id}: the server stopped before it had written the whole outcome")
     scope = f"decision {decision}" if decision is not None else f"{report.decisions} decisions"
     print(
         f"REPRODUCED: {scope} from {report.inputs} inputs "
