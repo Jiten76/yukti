@@ -53,10 +53,11 @@ pytest -q
 python scripts/check-readme-numbers.py
 ```
 
-Expect `N passed, 1 skipped` with no failures, and `number gate OK`: the test
-count the README states is the count the suite actually collects. The one skip
-is the tag-version check, which runs only in CI on a tag push (step 2 ran the
-same check for you).
+Expect `N passed, 3 skipped` with no failures, and `number gate OK`: the test
+count the README states is the count the suite actually collects. One skip is
+the tag-version check, which runs only in CI on a tag push (step 2 ran the
+same check for you). The other two are test files that need a Postgres database;
+they run when `YUKTI_TEST_POSTGRES_URL` names one.
 
 The tests were written with AI assistance and are not a human audit. What they
 pin down is listed by criterion in `CHANGELOG.md`.
