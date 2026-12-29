@@ -1,6 +1,6 @@
 # 0004: Yukti copies on several hosts
 
-Status: built 2026-12-24, not released, awaiting the owner.
+Status: built 2026-12-24, released in 0.8.0 on 2026-12-29.
 
 ## Why
 

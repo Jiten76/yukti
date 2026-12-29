@@ -4,6 +4,51 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+The reasons are in [decision 0003](docs/decisions/0003-production-state.md). An outside
+review and our own probes showed that 0.7.1 let leaks through after a restart, across two
+copies, and when one agent handed data to another.
+
+- **Restart and copies.** What each agent has read, its envelope, sessions and the human
+  queue are kept in a state file that several copies on one host can share. Each copy keeps
+  its own ledger; two copies on one ledger are refused.
+- **Copies on several hosts.** `YUKTI_STATE_URL` keeps the state in Postgres instead of a
+  file (`pip install 'yukti[postgres]'`). Lost commits after a failover are noticed and send
+  every egress to a human; [decision 0004](docs/decisions/0004-several-hosts.md) lists what
+  was tested and what was not.
+- A request asks the database for all it needs in one trip and commits its reads in another,
+  however many spans it holds. Before, every span waited several times.
+  Decision 0004 has the counts.
+- Slack and the dashboard are told after a request is judged, not in the middle of it.
+- An agent named by a number, or nested very deep, is found as the one work is handed to.
+- Any request that needs the state or the ledger while it is unavailable gets a 503 with
+  `Retry-After`. Some got a 500, among them every request whose token had to be looked up.
+- **Data between agents.** A span can name a shared `resource` with `access` read or write,
+  and a hand-off names its `child_agent`. An agent that receives data it may not send out
+  is held for a human (GATE) when it sends. Its own reads still give DENY.
+- **Policy for the gateway.** `GET /v1/flow-policy` tells a gateway where each agent may
+  send, what it holds and which held calls were released, so the gateway can stop the first
+  bad call without asking Yukti. Yukti still blocks nothing itself. The answer comes in
+  pages; finding what changed does not get slower with more agents.
+- **Signed human approval.** `POST /v1/approvals` accepts an SSH signature by a listed
+  approver over one exact call. A gateway claims it at `POST /v1/approvals/claim`, which
+  succeeds once across all gateways. It expires within 15 minutes. Keys that
+  are not hardware-backed are refused unless a setting allows them.
+- **Ledger in segments (off by default).** A ledger can be cut into sealed files, stored in
+  a bucket that refuses deletion, and verified from there. The open file and segments not
+  yet stored exist only on the local disk.
+- An input record keeps the one agent its relay vouched for, not the relay's whole list of
+  agents. A relay for 1,000 agents had made every record carry 1,000 names.
+- A review before release found ten ways past the first version of the above. All are fixed
+  and each has a test; decision 0003 names the worst.
+- `/v1/traces` answers 422, not 500, for a body that is not JSON or holds text that cannot
+  be stored.
+- Not solved: agents a relay may vouch for are read at start,
+  so adding one needs a restart; an old state file put back by hand is not detected (Postgres: it is, while a copy runs).
+
+**Found while testing the above, and fixed**
+
 - **Calls count in the order in which they happened, not in the order in which Yukti hears
   of them.** With two gateways, one can send its copies late (its Yukti was down, or its
   queue was long). A send that leaked and was heard of before the read it leaked stayed ALLOW
@@ -19,7 +64,7 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
   heard straight from an agent, whose own word on time is not taken, and calls older than the
   read window (`serve/order.py`, `tests/production/test_order_of_events.py`). The first version
   of this made the server three times slower on busy shared files; data that was followed to
-  the end is now not followed again, and the speed is what it was before.
+  the end is now not followed again.
 - **A crash no longer looks like a changed ledger.** Killed after it had written a call down
   and before it had written the judgement, the server left a ledger that `yukti replay` called
   a MISMATCH. Replay now names such a call as INTERRUPTED, only when it is the last before a
@@ -78,48 +123,12 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 - The README number gate names the failing tests when its run of the suite is not green.
   It used to print only the count, and on 2026-12-23 that hid which test had failed.
 
-## [0.8.0] - unreleased
+**Not shown for this release**
 
-The reasons are in [decision 0003](docs/decisions/0003-production-state.md). An outside
-review and our own probes showed that 0.7.1 let leaks through after a restart, across two
-copies, and when one agent handed data to another.
-
-- **Restart and copies.** What each agent has read, its envelope, sessions and the human
-  queue are kept in a state file that several copies on one host can share. Each copy keeps
-  its own ledger; two copies on one ledger are refused.
-- **Copies on several hosts.** `YUKTI_STATE_URL` keeps the state in Postgres instead of a
-  file (`pip install 'yukti[postgres]'`). Lost commits after a failover are noticed and send
-  every egress to a human; [decision 0004](docs/decisions/0004-several-hosts.md) lists what
-  was tested and what was not.
-- A request asks the database for all it needs in one trip and commits its reads in another,
-  however many spans it holds. Before, every span waited several times.
-  Decision 0004 has the counts.
-- Slack and the dashboard are told after a request is judged, not in the middle of it.
-- An agent named by a number, or nested very deep, is found as the one work is handed to.
-- Any request that needs the state or the ledger while it is unavailable gets a 503 with
-  `Retry-After`. Some got a 500, among them every request whose token had to be looked up.
-- **Data between agents.** A span can name a shared `resource` with `access` read or write,
-  and a hand-off names its `child_agent`. An agent that receives data it may not send out
-  is held for a human (GATE) when it sends. Its own reads still give DENY.
-- **Policy for the gateway.** `GET /v1/flow-policy` tells a gateway where each agent may
-  send, what it holds and which held calls were released, so the gateway can stop the first
-  bad call without asking Yukti. Yukti still blocks nothing itself. The answer comes in
-  pages; finding what changed does not get slower with more agents.
-- **Signed human approval.** `POST /v1/approvals` accepts an SSH signature by a listed
-  approver over one exact call. A gateway claims it at `POST /v1/approvals/claim`, which
-  succeeds once across all gateways. It expires within 15 minutes. Keys that
-  are not hardware-backed are refused unless a setting allows them.
-- **Ledger in segments (off by default).** A ledger can be cut into sealed files, stored in
-  a bucket that refuses deletion, and verified from there. The open file and segments not
-  yet stored exist only on the local disk.
-- An input record keeps the one agent its relay vouched for, not the relay's whole list of
-  agents. A relay for 1,000 agents had made every record carry 1,000 names.
-- A review before release found ten ways past the first version of the above. All are fixed
-  and each has a test; decision 0003 names the worst.
-- `/v1/traces` answers 422, not 500, for a body that is not JSON or holds text that cannot
-  be stored.
-- Not solved: agents a relay may vouch for are read at start,
-  so adding one needs a restart; an old state file put back by hand is not detected (Postgres: it is, while a copy runs).
+- Copies on separate machines. The tests with several hosts ran in containers on one computer.
+- How many events it can take. The only committed benchmark is of one worker (`docs/benchmark.md`)
+  and was measured on 0.6.4.
+- A review by a person. The outside reviews named here were made by AI models.
 
 ## [0.7.1] - 2026-12-22
 
