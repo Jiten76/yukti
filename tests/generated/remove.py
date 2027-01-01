@@ -20,8 +20,10 @@ H, R, T = "serve/shared_state.py", "core/evidence/redaction.py", "integrations/o
 W = "serve/order.py"
 #: name: (file, the safeguard, what replaces it)
 SAFEGUARDS: dict[str, tuple[str, str, str]] = {
-    "every recipient checked": (B, "all(_host_in(one, allow) for one in named)", "any(_host_in(one, allow) for one in named)"),
-    "several recipients read apart": (B, "    named = recipients(value)\n", "    named = [value]\n"),
+    "every recipient checked": (B, "all(_reaches(one, self.egress_allowlist)", "any(_reaches(one, self.egress_allowlist)"),
+    "a mailbox is a whole address": (B, 'not {mailbox, mailbox[mailbox.index("@"):]}.isdisjoint(map(_mail_entry, allow))',
+                                     'any(e and e.split("@")[1] == mailbox.split("@")[1] for e in map(_mail_entry, allow))'),
+    "several recipients read apart": (B, "        named = recipients(destination)\n", "        named = [destination]\n"),
     "a list is a destination": (B, "    named = bool(dest is not None and str(dest).strip())", "    named = isinstance(dest, str)"),
     "copies in a mail link": (B, 'frozenset({"to", "cc", "bcc"})', "frozenset()"),
     "only real host names": (B, "if not host or not _is_host_name(host):", "if not host:"),
@@ -55,6 +57,9 @@ WHERE = {"reads stored for all copies": SETUPS[3], "history lost with the state"
 LATE = ("calls in the order they happened", "looking back when a read is late", "what came later is not held against it",
         "late data goes on through files", "late data goes on into files", "clocks are not exact")
 
+#: seen in so few worlds that 250 of them can miss it
+RARE = ("every value of a repeated field", "a clean label softens nothing")
+
 CONTROL = "nothing removed"
 
 
@@ -72,7 +77,7 @@ def missed(name: str, late: bool = False) -> tuple[str, bool, str]:
         if name != CONTROL:
             target.write_text(text.replace(old, new))
         run = ["tests.generated.late", "--worlds", "200"] if late or name in LATE else \
-            ["tests.generated.drive", "--worlds", "250", "--setups", WHERE.get(name, SETUPS[0])]
+            ["tests.generated.drive", "--worlds", "1000" if name in RARE else "250", "--setups", WHERE.get(name, SETUPS[0])]
         p = subprocess.run([sys.executable, "-m", *run], check=False,
                            cwd=d, text=True, capture_output=True,
                            env={**os.environ, "PYTHONPATH": f"{d}/src{os.pathsep}{d}"})

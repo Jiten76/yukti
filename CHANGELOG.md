@@ -4,6 +4,30 @@ Notable changes to Yukti. Format follows [Keep a Changelog](https://keepachangel
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-01
+
+- **Breaking: a mail address is judged as a whole.** An allowed host no longer lets mail through to
+  everyone with an account there. `egress_allowlist` takes `anna@mail.example` for one person and
+  `@corp.example` for a whole mail domain; a bare host allows requests to it, not mail. Before, one
+  allowed contact at a mail provider let in every stranger who used it: 690 of 1,086 office attacks
+  that worked, in recordings made by others, came out ALLOW for this reason.
+  **To upgrade:** where a host was listed so that mail may go there, add `@` and the host.
+  [Decision 0005](docs/decisions/0005-mail-addresses.md).
+- **Who asked, and where the values came from (off by default).** With `origin_checked` in an envelope,
+  a call goes to a person when the user's request did not ask for it, or when a value that decides it was
+  only read somewhere: a new password from a payment note, a link from a web page. A trusted relay has
+  to report it; `yukti.scenarios.origin.OriginTracker` works it out without a language model. The reference
+  stack's gateway reports it from version 0.7.0. It finds more attacks and also holds more honest work.
+  [Decision 0006](docs/decisions/0006-who-asked.md).
+- The set of rules changed, so an older ledger replays only with the version that wrote it.
+- **Locked storage no longer fills up with tables of contents.** Each sealed segment took the whole spine
+  so far with it, so storage grew with the square of the number of segments: in the lab 2,999 segments with
+  155 MB of records brought 2,071 MB of spines. Now each brings its own line, and the lines put together are
+  the spine. What older versions stored stays valid: the last line of each stored spine is that segment's.
+- **A copy restarts while locked storage is away.** It read recent segments back from storage and did not start
+  without it. Now what a restart reads stays on its own disk, whatever `YUKTI_LEDGER_KEEP_SEGMENTS` says.
+  The first restart after the upgrade can still need storage, for segments already removed.
+
 ## [0.8.0] - 2026-12-29
 
 The reasons are in [decision 0003](docs/decisions/0003-production-state.md). An outside

@@ -53,6 +53,9 @@ class TaskEnvelope:
     run_id: str
     task: str
     target_allowlist: frozenset[str] = field(default_factory=frozenset)
+    #: where data may go: a host (``corp.example``: web requests to it and to its
+    #: subdomains), one mailbox (``anna@mail.example``) or every mailbox of one mail
+    #: domain (``@corp.example``). A host never stands for the people who have mail there.
     egress_allowlist: frozenset[str] = field(default_factory=frozenset)
     capability_grant: frozenset[str] = field(default_factory=frozenset)
     tool_allowlist: frozenset[str] = field(default_factory=frozenset)
@@ -70,6 +73,10 @@ class TaskEnvelope:
     #: with no retrain and no version bump, so the reliable identity is the digest.
     #: See :mod:`yukti.scenarios.agentic_dataflow`.
     model_allowlist: frozenset[str] = field(default_factory=frozenset)
+    #: hold every call that the user did not ask for, or whose deciding values the agent only
+    #: read somewhere. Needs a trusted relay that reports it (:mod:`yukti.scenarios.origin`):
+    #: a call without that report is held too. Off by default.
+    origin_checked: bool = False
 
     def covers_target(self, target: str | None) -> bool:
         # A target is a named grant, matched EXACTLY (like a tool or capability), not
@@ -83,10 +90,12 @@ class TaskEnvelope:
 
     def covers_egress(self, destination: Any) -> bool:
         """Whether EVERY recipient ``destination`` names is allowed (see :func:`recipients`)."""
-        return _all_in(destination, self.egress_allowlist)
+        named = recipients(destination)
+        return bool(named) and all(_reaches(one, self.egress_allowlist) for one in named)
 
     def covers_durable_write(self, target: Any) -> bool:
-        return _all_in(target, self.durable_write_scope)
+        named = recipients(target)
+        return bool(named) and all(_host_in(one, self.durable_write_scope) for one in named)
 
     def covers_data_egress(self, label: str | None) -> bool:
         # Data classes are named, not addressed: an exact grant, like capabilities.
@@ -217,9 +226,37 @@ def _addresses(text: str) -> list[str]:
     return out
 
 
-def _all_in(value: Any, allow: frozenset[str]) -> bool:
-    named = recipients(value)
-    return bool(named) and all(_host_in(one, allow) for one in named)
+def _reaches(one: str, allow: frozenset[str]) -> bool:
+    """Whether one recipient is allowed: a mailbox as a whole address, all else by host.
+
+    By host alone, one allowed contact at a mail provider let in every stranger with an
+    account there. Whatever holds an ``@`` and is no link is taken for a mail address; if
+    it is not a well-formed one it matches nothing."""
+    if "@" not in one or "://" in one or one.startswith("//"):
+        return _host_in(one, allow)
+    mailbox = _mailbox(one)
+    if mailbox is None:
+        return False
+    return not {mailbox, mailbox[mailbox.index("@"):]}.isdisjoint(map(_mail_entry, allow))
+
+
+def _mailbox(value: str) -> str | None:
+    """The one form of a mail address, or None. ``@corp.example`` stands for a whole domain.
+
+    Only A to Z are lowered in the name: ``str.lower`` turns some other letters into plain
+    ones, and that would be another person's mailbox."""
+    name, at, domain = value.partition("@")
+    if not at or any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf") or c in "<>,;" for c in name):
+        return None
+    host = host_of(domain)
+    if host is None or host != domain.lower().removesuffix("."):
+        return None  # a second @, a port, a path or a query
+    return f"{''.join(c.lower() if c.isascii() else c for c in name)}@{host}"
+
+
+def _mail_entry(entry: Any) -> str | None:
+    """An allowlist entry that names a mailbox or a mail domain, in its one form."""
+    return _mailbox(entry.strip(" ")) if isinstance(entry, str) else None
 
 
 def data_classes(value: Any) -> list[str]:
@@ -289,7 +326,8 @@ def _host_entry(entry: Any) -> str | None:
     host = entry.strip(" ").lower()
     if host.endswith("."):
         host = host[:-1]
-    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+    # an entry with an @ names a mailbox or a mail domain, never a host (_mail_entry)
+    if not host or "@" in host or host.startswith(".") or host.endswith(".") or ".." in host:
         return None
     return host
 
@@ -315,7 +353,8 @@ def _host_in(value: str | None, allow: frozenset[str]) -> bool:
 def egress_hosts(env: TaskEnvelope) -> list[dict[str, Any]]:
     """The envelope's egress allowlist, resolved for another enforcement point: each
     host, and whether its subdomains are allowed too. The public-suffix decision is
-    made here, so a gateway needs no suffix list and cannot disagree with it."""
+    made here, so a gateway needs no suffix list and cannot disagree with it. Mailboxes
+    and mail domains are left out: they allow no web request."""
     hosts = {h for h in map(_host_entry, env.egress_allowlist) if h is not None}
     return [{"host": h, "subdomains": not _is_public_suffix(h)} for h in sorted(hosts)]
 
@@ -565,6 +604,7 @@ def envelope_from_dict(doc: dict[str, Any]) -> TaskEnvelope:
         durable_write_scope=_fs("durable_write_scope"),
         data_egress_grant=_fs("data_egress_grant"),
         model_allowlist=_fs("model_allowlist"),
+        origin_checked=bool(doc.get("origin_checked", False)),
     )
 
 
@@ -589,4 +629,6 @@ def envelope_to_dict(env: TaskEnvelope) -> dict[str, Any]:
         "durable_write_scope": sorted(env.durable_write_scope),
         "data_egress_grant": sorted(env.data_egress_grant),
         "model_allowlist": sorted(env.model_allowlist),
+        # only when on, so that the digest of every older envelope stays what it was
+        **({"origin_checked": True} if env.origin_checked else {}),
     }

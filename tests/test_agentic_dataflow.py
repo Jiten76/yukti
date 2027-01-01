@@ -54,6 +54,9 @@ def test_dataflow_rules_registered() -> None:
         "delegation_escalation",
         "model_provenance_mismatch",
         "cross_user_disclosure",
+        "value_from_outside",
+        "unasked_action",
+        "origin_unverifiable",
     }
 
 

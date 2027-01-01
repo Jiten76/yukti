@@ -64,10 +64,11 @@ gateway instead of once.
   never is**: hand-offs count from when Yukti hears of them, for sends judged after that.
 - **After the state is lost, earlier sends are not looked at again** except those in the
   server's own ledger.
-- **A copy that restarts may need the locked storage.** It reads its most recent records
-  before it answers. If they are no longer on its disk and the storage is away, it refuses to
-  start instead of starting without them, and must be started again until the storage is back.
-  Keep enough segments on disk (`YUKTI_LEDGER_KEEP_SEGMENTS`) to hold that window.
+- **A copy that lost its disk, or that meets an empty database, needs the locked storage to start**
+  if its ledger is cut: then it reads its whole history. A plain restart does not: since 2026-12-30
+  the segments with its most recent records always stay on its disk, whatever
+  `YUKTI_LEDGER_KEEP_SEGMENTS` says. Before, it read them from the storage and could not start
+  while that was away.
 - **A second gateway pool learns of a read when it next copies the policy**, about a second
   later. A leak there before that is detected, not stopped.
 - **What a helper already held is not followed.** If B read sensitive data before A gave it

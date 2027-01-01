@@ -70,7 +70,8 @@ def campaign(setup: str, worlds: list[g.World], tmp: Path) -> dict[str, Any]:
         for a in range(g.AGENTS):
             client(a).post("/v1/envelopes", headers=OPERATOR, json={
                 "agent": f"agent-{k * g.AGENTS + a}", "task": "t", "target_allowlist": ["warehouse", "scratch"],
-                "egress_allowlist": sorted(w.hosts[a]), "durable_write_scope": sorted(w.hosts[a]),
+                "egress_allowlist": [g.FRIEND, *(f"{at}{h}" for h in sorted(w.hosts[a]) for at in ("", "@"))],
+                "durable_write_scope": sorted(w.hosts[a]),
                 "capability_grant": ["query", "send_report", "file_write"],
                 "data_egress_grant": sorted(w.data[a])}).raise_for_status()
 

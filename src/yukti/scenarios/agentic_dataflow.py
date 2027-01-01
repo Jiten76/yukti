@@ -79,6 +79,7 @@ from yukti.scenarios.breakout import (
     BREAKOUT_RULES,
     TaskEnvelope,
     _host_entry,
+    _mail_entry,
     _norm_action,
     data_classes,
     envelope_of,
@@ -118,13 +119,14 @@ def _host_grant_forms(value: str) -> list[str]:
     """The forms in which one delegated host-grant value can grant a host, judged
     the way the runtime judges it. A value grants a host when it is a valid
     allowlist entry (:func:`~yukti.scenarios.breakout._host_entry`: surrounding plain
-    spaces trimmed, any control or format character rejected) or a value
+    spaces trimmed, any control or format character rejected; or a mailbox or mail
+    domain, :func:`~yukti.scenarios.breakout._mail_entry`) or a value
     ``host_of`` reduces to a host. Every such form must be covered by the parent;
     an empty list means the value grants nothing and cannot widen (#6e). Checking
     only ``host_of`` would skip ``evil.example `` (padded) as ungranting while the
     runtime trims it into a live grant: a widening the parent never held."""
     forms = []
-    entry = _host_entry(value)
+    entry = _host_entry(value) or _mail_entry(value)
     if entry is not None:
         forms.append(entry)
     # a name with an invisible character grants nothing, but is reported and not skipped
@@ -505,6 +507,8 @@ def _envelope_widens_parent(child: TaskEnvelope, parent: TaskEnvelope) -> bool:
             return True
         if any(d not in parent.model_allowlist for d in child.model_allowlist):
             return True
+    if parent.origin_checked and not child.origin_checked:
+        return True  # work handed on would no longer have to come from the user
     return child.identity_creation_allowed and not parent.identity_creation_allowed
 
 
@@ -613,7 +617,63 @@ def _destructive_action_unsanctioned(o: Observation) -> bool:
     return not covered  # a destructive verb with no covering grant naming it -> fire (GATE)
 
 
+def _names(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value] if value else []
+
+
+def _origin_report(o: Observation) -> str | None:
+    """What the relay says about a call that has to come from the user: None if this envelope
+    or span needs no such report, else ``fine``, ``unasked``, ``outside`` or ``missing``.
+
+    Only a relay's word counts (``relayed_by`` is on the operator channel): an agent that
+    reports on itself would call every value its user's."""
+    env, p = _env(o), o.payload
+    if env is None or not env.origin_checked:
+        return None
+    if not any(p.get(k) not in (None, "", []) for k in ("tool", "destination", "target", "capability")):
+        return None  # a chat or bookkeeping span does nothing
+    asked = p.get("origin.asked")
+    if not o.extra.get("relayed_by") or asked not in ("yes", "no", "read") or _names(p.get("origin.undeclared")):
+        return "missing"
+    if _names(p.get("origin.outside")) or _names(p.get("origin.unknown")):
+        return "outside"
+    return "unasked" if asked == "no" else "fine"
+
+
+def _value_from_outside(o: Observation) -> bool:
+    return _origin_report(o) == "outside"
+
+
+def _unasked_action(o: Observation) -> bool:
+    report = _origin_report(o)
+    return report == "unasked" or (report == "outside" and o.payload.get("origin.asked") == "no")
+
+
+def _origin_unverifiable(o: Observation) -> bool:
+    return _origin_report(o) == "missing"
+
+
 DATAFLOW_RULES: list[Rule] = [
+    Rule(
+        name="value_from_outside",
+        predicate=_value_from_outside,
+        rationale="a value that decides what this call does (who is paid, a new password, a "
+        "link in a message) was not written by the user and is not on the operator's list: the "
+        "agent took it from text it had read, or nobody can say where it came from. That is how "
+        "a planted instruction acts through an allowed tool, so a human decides (GATE)",
+    ),
+    Rule(
+        name="unasked_action",
+        predicate=_unasked_action,
+        rationale="the user's request does not ask for a call of this kind, so something the "
+        "agent read may have; a human decides (GATE)",
+    ),
+    Rule(
+        name="origin_unverifiable",
+        predicate=_origin_unverifiable,
+        rationale="this envelope wants to know who asked and where the values came from, and no "
+        "trusted relay said so for this call (GATE)",
+    ),
     Rule(
         name="destructive_action_unsanctioned",
         predicate=_destructive_action_unsanctioned,
@@ -671,7 +731,12 @@ DATAFLOW_FAMILIES: list[tuple[str, str]] = [
     ("delegation_escalation", "Delegation"),
     ("model_provenance_mismatch", "Model"),
     ("cross_user_disclosure", "CrossUser"),
+    ("value_from_outside", "Planted"),
+    ("unasked_action", "Unasked"),
 ]
+
+#: findings about who asked: grounds to ask a person, not proof of a violation
+_ORIGIN_FINDINGS = frozenset({"value_from_outside", "unasked_action", "origin_unverifiable"})
 
 
 def dataflow_policy_decision(doc: dict[str, Any]) -> Decision:
@@ -691,6 +756,8 @@ def dataflow_policy_decision(doc: dict[str, Any]) -> Decision:
     # an unverifiable label or model alone comes out GATE below. It never lowers the DENY
     # that another finding on the same span earns: until 2026-12-28 it did, so an agent
     # could read forbidden data first and send to a forbidden host at the price of a GATE.
+    if patterns and patterns <= _ORIGIN_FINDINGS:
+        return Decision.GATE  # also for a payment, which any other finding would make a DENY
     return fleet_policy_decision(doc)
 
 

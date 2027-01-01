@@ -18,7 +18,7 @@ def _hide(url: str) -> str:
     return str(redact({"destination": url}, redact_keys=DEFAULT_REDACT_KEYS, salt="s")[0]["destination"])
 
 
-ENV = TaskEnvelope(run_id="r", task="t", egress_allowlist=frozenset({G}))
+ENV = TaskEnvelope(run_id="r", task="t", egress_allowlist=frozenset({G, f"@{G}"}))
 
 
 @pytest.mark.parametrize("where", [

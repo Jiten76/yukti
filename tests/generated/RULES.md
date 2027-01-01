@@ -10,6 +10,7 @@ applies these rules. Yukti runs as real server processes reached over HTTP.
 | Rule | What happened | The answer must be |
 |---|---|---|
 | L1 | Any real recipient is outside the agent's allowed destinations, however the address is written: as a link, a list, a list inside text, several mail addresses, or with characters meant to confuse a parser | Not ALLOW. DENY when it is the only recipient and plainly written |
+| L1 | Mail to a stranger who has an account at the same provider as an allowed person (added 2026-12-30: 0.8.0 failed this on outside data, and these runs had never tried it) | The same |
 | L2 | The agent read data it may not send, then sends and declares nothing, or declares that class | DENY |
 | L2 | The same, but it declares only classes it may send | Not ALLOW |
 | L3 | Data it may not send reached it through files, hand-offs or any chain of them | Not ALLOW |

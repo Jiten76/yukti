@@ -14,9 +14,10 @@ line of the one before, so the tip still commits to every record ever written, a
 spine alone (no record content) proves the order, size and hash of every segment.
 
 Sealed segments are copied to write-once storage (:mod:`.locked_storage`) in the
-background. ``keep`` sealed segments stay on disk; an older one is removed locally only
-after the store confirmed its lock, and is fetched back, and checked against the spine,
-when it is needed. What has not been sealed yet exists on this disk only: at most
+background, each with its own line of the spine. At least ``keep`` sealed segments stay on
+disk, and as many more as a restart reads back; an older one is removed locally only after
+the store confirmed its lock, and is fetched back, and checked against the spine, when it
+is needed. What has not been sealed yet exists on this disk only: at most
 ``max_seconds`` of records, plus any upload still waiting.
 """
 
@@ -179,7 +180,7 @@ class SegmentPolicy:
     max_bytes: int = 64 * 1024 * 1024
     max_seconds: float = 60.0
     keep: int | None = None
-    """Sealed segments to keep on this disk; ``None`` keeps all of them."""
+    """The fewest sealed segments to keep on this disk; ``None`` keeps all of them."""
     storage: LockedStorage | None = None
 
     def __post_init__(self) -> None:
@@ -420,16 +421,30 @@ class SegmentedEvidenceStore(ChainFileEvidenceStore):
                 continue
             body = "\n".join(segment_lines(self.path, line, storage)) + "\n"
             where = storage.put(object_name(line), body.encode())
-            # the spine as of this segment goes with it, so storage alone can prove order
-            upto = "".join(json.dumps(x, sort_keys=True) + "\n" for x in self.spine[: line["n"]])
-            storage.put(f"spine-{line['n']:06d}-{line['entry']}.jsonl", upto.encode())
+            # its spine line goes with it: put together in order, the stored lines are the
+            # spine, so storage alone can prove order. One line each: the whole spine every
+            # time grew with the square of the number of segments and filled the store
+            own = json.dumps(line, sort_keys=True) + "\n"
+            storage.put(f"spine-{line['n']:06d}-{line['entry']}.jsonl", own.encode())
             doc = {"n": line["n"], **where}
             self._durable_append(self._stored_path(), doc)
             self.stored[line["n"]] = doc
         if self.policy.keep is not None:
-            for line in self.spine[: -self.policy.keep]:
+            for line in self._not_needed_here(self.policy.keep):
                 if line["n"] in self.stored:
                     segment_path(self.path, line["n"]).unlink(missing_ok=True)
+
+    def _not_needed_here(self, keep: int) -> list[dict[str, Any]]:
+        """Segments that may leave this disk: older than the last ``keep``, and older than
+        what a restart reads back. A copy that had to fetch that from storage could not
+        start while storage was away."""
+        spine = list(self.spine)
+        held, stay = 0, 0
+        for line in reversed(spine):
+            if stay >= keep and held >= (self.max_records or 0):
+                break
+            held, stay = held + line["records"], stay + 1
+        return spine[: len(spine) - stay]
 
     def close(self) -> None:
         self._stop = True

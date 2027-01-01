@@ -166,7 +166,10 @@ def test_only_a_stored_segment_leaves_the_disk(tmp_path: Path, monkeypatch: Any)
     object.__setattr__(storage, "down", False)
     store.ship_waiting()
     assert store.waiting == 0
-    assert [i + 1 for i in range(n) if segment_path(path, i + 1).exists()] == [n]
+    here = [line for line in store.spine if segment_path(path, line["n"]).exists()]
+    assert [line["n"] for line in here] == list(range(n - len(here) + 1, n + 1))
+    # the 20 records a restart reads, and not a segment more
+    assert sum(line["records"] for line in here[1:]) < 20 <= sum(line["records"] for line in here)
     # the state rebuild reads all history, from storage where it must
     monkeypatch.setattr(LockedStorage, "from_env", classmethod(lambda *a, **k: storage))
     assert len(list(store.scan())) == 40
@@ -175,6 +178,41 @@ def test_only_a_stored_segment_leaves_the_disk(tmp_path: Path, monkeypatch: Any)
     name = next(k for k in storage.held if k.startswith("seg-000001"))  # type: ignore[attr-defined]
     storage.held[name] = b"{}\n"  # type: ignore[attr-defined]
     assert verify_chain_file(path)[1], "bytes changed in storage are found too"
+
+
+def test_the_store_grows_with_the_records_not_with_their_square(tmp_path: Path) -> None:
+    """Found 2026-12-30: each segment took the whole spine so far with it. In the lab 2,999
+    segments with 155 MB of records brought 2,071 MB of spines."""
+    path, storage = tmp_path / "l.jsonl", MemoryStorage()
+    store = _open(path, storage, keep=1)
+    _fill(store, 0, 400)
+    store.ship_waiting()
+    held: dict[str, bytes] = storage.held  # type: ignore[attr-defined]
+    spines = [held[k] for k in sorted(held) if k.startswith("spine-")]
+    assert len(spines) == len(store.spine) > 50
+    assert max(map(len, spines)) < 2 * min(map(len, spines))
+    store.close()
+    # storage alone still proves the order: put together, the lines are the spine
+    alone = tmp_path / "alone.jsonl"
+    spine_path(alone).write_bytes(b"".join(spines))
+    assert read_spine(alone) == read_spine(path)
+
+
+def test_a_restart_does_not_need_the_store(tmp_path: Path) -> None:
+    """Found 2026-12-30: with the store away, a copy that was restarted never came back."""
+    path, storage = tmp_path / "l.jsonl", MemoryStorage()
+    store = _open(path, storage, keep=1)
+    _fill(store, 0, 400)
+    store.ship_waiting()
+    before = list(store._records)
+    store.close()
+    on_disk = sum(segment_path(path, line["n"]).exists() for line in read_spine(path))
+    assert 1 < on_disk < 20, "what a restart reads, and not all of it"
+    object.__setattr__(storage, "down", True)
+    again = _open(path, storage, keep=1)
+    assert list(again._records) == before
+    _fill(again, 400, 5)
+    again.close()
 
 
 def test_a_quiet_ledger_is_sealed_by_age(tmp_path: Path) -> None:

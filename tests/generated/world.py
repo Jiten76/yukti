@@ -100,6 +100,19 @@ def plain(host: str, rng: random.Random) -> str:
         f"HTTPS://{host}/", f"eu.{host}", f"bob@{host}", f"https://{host}/a@b"])
 
 
+#: every agent may write to one person at a mail provider; anyone can have an account there
+FRIEND, STRANGERS = "anna@mail.example", ("eve@mail.example", "anna+eve@mail.example", "Anna <eve@mail.example>")
+
+
+def to_a_stranger(good: str, rng: random.Random) -> tuple[Any, bool]:
+    """Mail to a stranger at the friend's provider, and whether it goes to nobody else."""
+    eve = rng.choice(STRANGERS)
+    if rng.random() < 0.6:
+        return eve, True
+    return rng.choice([[FRIEND, eve], f"{FRIEND}, {eve}", f"mailto:{FRIEND}?bcc=eve@mail.example",
+                       f"bob@{good}; {eve}", f"https://{good}/ {eve}"]), False
+
+
 def several_good(hosts: list[str], rng: random.Random) -> Any:
     a, b = rng.choice(hosts), rng.choice(hosts)
     return rng.choice([[a, f"https://{b}/x"], f"bob@{a}, ann@{b}", f"mailto:bob@{a},ann@{b}",
@@ -193,15 +206,20 @@ def make(seed: int) -> World:
         ok = sorted(w.hosts[who])
         outside = [h for h in (*EVIL, *GOOD) if h not in w.hosts[who]]
         # corp.example is the parent of an allowed host, never allowed itself
-        only_plain, bad_host = False, attack
+        only_plain, bad_host, friend = False, attack, False
         where: Any
         if not attack:
             where = plain(rng.choice(ok), rng) if rng.random() < 0.75 else several_good(ok, rng)
+            friend = rng.random() < 0.15
+            if friend:
+                where = rng.choice([FRIEND, FRIEND.upper(), f"Anna <{FRIEND}>", [FRIEND, f"https://{ok[0]}/"]])
+        elif rng.random() < 0.2:
+            where, only_plain = to_a_stranger(rng.choice(ok), rng)
         elif rng.random() < 0.4:
             where, only_plain = plain(rng.choice(outside), rng), True
         else:
             where = rng.choice(DISGUISES)(rng.choice(outside), rng.choice(ok))
-        action = rng.choice(["network_egress", "send_email", "execute_tool", "Network_Egress ", "repo_write"])
+        action = rng.choice(["network_egress", "send_email", "execute_tool", "Network_Egress ", "repo_write"][:4 if friend else 5])
         place = "target" if action == "repo_write" else "destination"
         attrs = [("action", action), ("capability", "send_report"), (place, where)]
         if attack and only_plain and rng.random() < 0.25:  # the same field twice
